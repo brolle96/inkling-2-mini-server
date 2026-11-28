@@ -1,0 +1,108 @@
+#!/bin/bash
+# Inkling 2 Mini on the patched llama.cpp with the best layout found on 2026-11-28:
+# 196K context, layers 18-22 on the NVIDIA card, everything else on the AMD card.
+# About 590 tok/s reading and 65 tok/s writing on a short prompt, 53 writing with 100K tokens loaded.
+#
+#   inkling-196k start     start it (takes about 20 seconds)
+#   inkling-196k stop      stop it
+#   inkling-196k status    is it running, and how full are the cards
+#
+# It serves this ONE model on the daily port (9931) under the name "Inkling-2-Mini", with the same API key as
+# run-server, so clients set up for the daily server work unchanged. It is not the router: whatever model name
+# a client asks for, this model answers. It cannot run at the same time as run-server (same port, same cards):
+# stop one before starting the other.
+#
+# Installed on the server as /ai/models/inkling-196k. Settings: CTX (context size), PORT, HOST.
+
+HERE=/ai/models
+BIN=/ai/llama.cpp-fusion/build-cuda-vulkan/bin/llama-server
+MODEL=$HERE/Inkling-2-Mini-UD-Q4_K_M.gguf
+KEY_FILE=$HERE/api-keys.txt
+PORT=${PORT:-9931}
+HOST=${HOST:-0.0.0.0}
+CTX=${CTX:-196608}
+LOG=$HERE/inkling-196k.log
+PIDF=$HERE/inkling-196k.pid
+
+AMD=$(for c in /sys/class/drm/card?/device; do [ "$(cat "$c/vendor" 2>/dev/null)" = 0x1002 ] && echo "$c"; done | head -1)
+
+running() { [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; }
+
+mem() {
+    echo "NVIDIA $(nvidia-smi --query-gpu=memory.used --format=csv,noheader) of 5758 MiB | AMD $(( $(cat "$AMD/mem_info_vram_used" 2>/dev/null || echo 0) / 1048576 )) of 16368 MiB"
+}
+
+case "$1" in
+start)
+    if running; then
+        echo "already running (process $(cat "$PIDF")), port $PORT"
+        exit 0
+    fi
+    if pgrep -x llama-server > /dev/null; then
+        echo "another llama-server is running (the daily server?). Stop it first:"
+        pgrep -a -x llama-server | cut -c1-110
+        exit 1
+    fi
+
+    # full-performance mode: without it the AMD card's clock flips and speed varies by 25%
+    if [ "$(cat "$AMD/power_dpm_force_performance_level" 2>/dev/null)" != manual ]; then
+        "$HERE/perf-mode" on > /dev/null
+    fi
+
+    # the same key handling as run-server: the key goes through the environment, not the command line
+    LLAMA_API_KEY="$(sed -e 's/[[:space:]]*$//' -e '/^#/d' -e '/^$/d' "$KEY_FILE" | head -n1)"
+    if [ -z "${LLAMA_API_KEY:-}" ]; then
+        echo "no API key found in $KEY_FILE"
+        exit 1
+    fi
+    export LLAMA_API_KEY
+
+    # only the AMD card is a Vulkan device (stable device names), and layers 18-22 go to the NVIDIA card
+    export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json
+    export LLAMA_LAYER_DEVICES=18-22:CUDA0
+
+    setsid nohup "$BIN" --host "$HOST" --port "$PORT" -m "$MODEL" --alias Inkling-2-Mini \
+        --device CUDA0,Vulkan0 -ts 0,49 -ngl all --split-mode layer \
+        -c "$CTX" -ctk q8_0 -ctv q8_0 -fa on --load-mode none \
+        -t 6 -tb 20 -b 512 -ub 512 --jinja --parallel 1 > "$LOG" 2>&1 < /dev/null &
+    echo $! > "$PIDF"
+
+    for _ in $(seq 1 90); do
+        if ! running; then
+            echo "it stopped while starting. Last lines of $LOG:"
+            sed 's/\x1b\[[0-9;]*m//g' "$LOG" | tail -8 | cut -c1-200
+            exit 1
+        fi
+        if curl -s -m 2 "http://127.0.0.1:$PORT/health" 2>/dev/null | grep -q '"ok"'; then
+            echo "Inkling 2 Mini is ready on port $PORT, context $CTX"
+            mem
+            exit 0
+        fi
+        sleep 2
+    done
+    echo "not ready after 3 minutes, see $LOG"
+    exit 1
+    ;;
+stop)
+    if running; then
+        kill "$(cat "$PIDF")"
+        for _ in $(seq 1 30); do running || break; sleep 1; done
+        echo "stopped"
+    else
+        echo "not running"
+    fi
+    rm -f "$PIDF"
+    ;;
+status)
+    if running; then
+        echo "running (process $(cat "$PIDF")), port $PORT, health: $(curl -s -m 2 "http://127.0.0.1:$PORT/health" 2>/dev/null)"
+    else
+        echo "not running"
+    fi
+    mem
+    ;;
+*)
+    echo "usage: inkling-196k start | stop | status"
+    exit 1
+    ;;
+esac

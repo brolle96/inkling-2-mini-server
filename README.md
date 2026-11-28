@@ -23,7 +23,9 @@ What made the difference, in order: experts back on the card (one upstream fix),
 the AMD card's clock held steady (it was flipping between a slow and a fast gear), faster shaders for two small
 steps, and keeping the full-attention layers off the slow NVIDIA card.
 
-The patched build is a test build. The server's daily setup still runs the stock build.
+The patched build is a test build. The server's daily setup still runs the stock build. To use the patched
+build from a client such as OpenCode, start it on the server with `/ai/models/inkling-196k start`
+([server/inkling-196k.sh](server/inkling-196k.sh)); it takes the daily server's port and key.
 
 ## What is in here
 

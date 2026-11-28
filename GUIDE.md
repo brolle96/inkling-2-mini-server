@@ -354,6 +354,27 @@ LLAMA_LAYER_DEVICES=18-22:CUDA0 /ai/llama.cpp-fusion/build-cuda-vulkan/bin/llama
 Add `--host`, `--port` and the API key as needed. What it does: layers 18–22 run on the NVIDIA card, everything else
 (including all four full-attention layers) on the AMD card.
 
+**The same as one command** (added 2026-11-28 so it can be used from OpenCode):
+
+```bash
+/ai/models/inkling-196k start
+```
+
+```bash
+/ai/models/inkling-196k stop
+```
+
+```bash
+/ai/models/inkling-196k status
+```
+
+It serves this one model on the daily port 9931 under the name `Inkling-2-Mini`, with the same API key as
+`run-server`, so OpenCode and other clients set up for the daily server work unchanged. It is not the router:
+whatever model name a client asks for, Inkling answers. It cannot run at the same time as `run-server` (same port,
+same cards): stop one before starting the other. It switches full-performance mode on if needed. Log:
+`/ai/models/inkling-196k.log`. Checked 2026-11-28: reachable from the Mac, requests without the key are refused,
+a chat answer wrote at 64.6 tok/s, and a tool call was returned correctly.
+
 | | Read | Write | Memory |
 |---|---|---|---|
 | Short prompt (2,330 tokens) | 590 | **65** | NVIDIA 3.8 GB, AMD 15.9 GB |
@@ -375,6 +396,8 @@ Add `--host`, `--port` and the API key as needed. What it does: layers 18–22 r
   works when started by hand. **Not yet tested: a real restart of the computer.**
 - The test server (port 9941) is stopped. The daily server (`run-server`, port 9931) was not running; the owner
   starts it by hand. It still uses the stock build and the old presets (Inkling there writes at ~14 tok/s).
+- At the owner's request the optimized build was started with `/ai/models/inkling-196k start` on port 9931 on the
+  evening of 2026-11-28, to try it from OpenCode. It keeps running until it is stopped or the computer restarts.
 - `/ai/llama.cpp-fusion` is on branch `test-loads4`, commit `40b12a5e3`, nothing uncommitted: upstream `8e23278c7` +
   four upstream pull requests + our six patches. `bin/llama-server` is built from it. `bin/llama-server.ref` is the
   build from before our patches 3–6 (for comparisons). `scripts/make-llama-tree.sh` in the project rebuilds the
