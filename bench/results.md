@@ -572,3 +572,27 @@ of them and is not the AMD card overflowing.
 
 Not measured: this layout with the context almost full, at 262K context, and with the draft model on the NVIDIA
 card's free memory.
+
+## 2026-11-28 18:40, SSD read speed (for models that do not fit in memory)
+
+Drive: WD Blue SN5000 2TB, PCIe 4.0 x4 (link at full speed), XFS, scheduler `none`, read-ahead 128 KiB.
+Measured with `bench/ssd_read_test.py` on part 2 of the Qwen3.8-Flash-Next file (46.5 GiB), reading straight from
+the drive (O_DIRECT, the file cache is not used), 3 seconds per case. The Inkling server was loaded but idle.
+
+| Read pattern | Readers | MiB/s | Reads/s |
+|---|---|---|---|
+| In order, 8 MiB | 1 | 4,093 | 512 |
+| In order, 8 MiB | 4 | 4,720 | 590 |
+| Random, 2 MiB (one expert per read) | 1 | 2,736 | 1,368 |
+| Random, 2 MiB | 4 | 4,242 | 2,121 |
+| Random, 2 MiB | 16 | 4,463 | 2,231 |
+| Random, 2 MiB | 32 | 4,372 | 2,186 |
+| Random, 128 KiB (like a memory-mapped file with read-ahead) | 1 | 690 | 5,519 |
+| Random, 128 KiB | 6 | 2,546 | 20,371 |
+| Random, 128 KiB | 32 | 3,923 | 31,382 |
+| Random, 4 KiB (lookup-table rows) | 1 | 40 | 10,123 |
+| Random, 4 KiB | 32 | 730 | 186,936 |
+
+So an engine that reads whole experts with 4 or more readers gets about 4,300 MiB/s, roughly 2,200 experts per
+second. A program that waits on single small reads gets 700 MiB/s per thread. One lookup-table row costs about
+0.1 ms. Not measured: a long run (the drive may slow down when hot), and the speed while the processor is busy.

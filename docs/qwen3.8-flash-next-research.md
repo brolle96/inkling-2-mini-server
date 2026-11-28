@@ -81,6 +81,30 @@ alone, not for system memory and cards together.
 Context memory looks small for this model: 12 full-attention layers with 2 key/value heads of 256 values. My
 estimate is under 1 GB per 65,536 tokens with an 8-bit cache. The first load will show the real number.
 
+### 1.5 SSD speed, and what it means for files that do not fit (measured 18:40; estimates are mine)
+
+The drive is a WD Blue SN5000 2TB on a full-speed PCIe 4.0 link. Measured with `bench/ssd_read_test.py` (table in
+`bench/results.md`): **about 4,300 MiB/s when whole experts are read by 4 or more readers** (2,200 experts per
+second), 2,700 MiB/s with one reader, and only 700 MiB/s per thread in small 128 KiB pieces, which is how a
+memory-mapped file is read.
+
+The hard limit for any engine is: SSD speed divided by the bytes that must come from the disk per token. Expert
+use in this model is close to uniform (section 2.4), so the share read from disk is about the share that does not
+fit. With about 60,000 MiB of weights in memory (cards and system memory together):
+
+| File | Weights without the lookup table, MiB | Not in memory | From disk per token, MiB | Limit from the disk, tok/s |
+|---|---|---|---|---|
+| UD-IQ3_XXS (ours) | 52,300 | 0 | 0 | none |
+| UD-Q3_K_XL (89.5 GB) | 57,900 | 0 | 0 | none (small margin) |
+| UD-IQ4_XS (93.7 GB) | 61,900 | about 3% | about 35 to 45 | over 90 |
+| UD-Q4_K_XL (111.3 GB) | 78,700 | about 23 to 26% | about 330 to 370 | about 12 to 13 |
+
+The limit only counts the reading. The calculating takes time too (stock llama.cpp: 12 to 24 tok/s when everything
+is in memory). An engine that reads ahead while the cards work can come close to the lower of the two numbers. A
+program that stops and waits for each read adds the two times. So for the 4-bit file my estimate is 7 to 12 tok/s
+with a streaming engine and 3 to 5 with plain memory mapping. For UD-IQ4_XS the disk hardly matters: a few percent
+on disk costs little even with plain llama.cpp.
+
 ### 1.4 State of the server (2026-11-28 18:20)
 
 - The optimized Inkling server is running on the daily port and uses both cards. A Qwen test needs it stopped
