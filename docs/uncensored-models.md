@@ -55,6 +55,38 @@ DeepSeek V4.1 Flash 1017 (not recommended, same reason we skipped the normal ver
 - `audreyt/DeepSeek-V4.1-Flash-Abliterated-GGUF`: 366 GB files, Mac (Metal) only. Cannot run here.
 - 1 to 2 bits, 5 to 8 hours to download, expected 2 to 4 tok/s here.
 
+### DeepSeek V4.1 Flash 1017, second round (2026-11-28 evening)
+
+The user chose **`Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-GGUF`** (queued by
+`/ai/models/queue-deepseek-coder.sh`, copy in `server/queue-deepseek-coder.sh`, log `queue-deepseek-coder.log`;
+it waits for the other two download scripts). Facts from its card and its parent (ISTA-DASLab Coder):
+- 192 of 384 routed experts kept per layer, chosen for code, tool use and long context. IQ2_XXS (GSQ-RCO), about
+  1.05 bits per weight. 5 model parts (72.1 GB) + `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` (110.6 GB, must be found as part
+  00006: the script makes that link). Mainline llama.cpp b11870 or newer.
+- ISTA's scores, Coder vs the full model: SWE-bench Verified 77.0 vs 81.2, LiveCodeBench v6 88.6 vs 89.7. ISTA calls it
+  experimental and says general (non-coding) use is weaker.
+- Uncensored by copying 82 dense tensors from AtomicChat's uncensored model; refusals 86.4% to 0% (Abiray's own claim).
+- My estimate: 72 GB without the lookup table, so only about 12 GB has to come from the SSD; roughly 5 to 10 tok/s.
+  Not measured. No card says whether Vulkan or ROCm runs this architecture.
+
+Other repos seen in this round: `Abiray/...-GSQ-RCO-IQ2_XXS-GGUF` (unpruned, 138.6 GB + the same 110.6 GB lookup table,
+identical checksum; KLD 0.0095 vs its parent), `hsmorikawa` and `10exdev` (ungated copies of orcarouter's Mix files),
+`patrickbdevaney/...-REAP192-GGUF` (91.9 GB, pruned, not uncensored), `Baekpica/...-UNCENSORED-VQ-GGUF` (1.6-bit VQ,
+needs a CUDA-only engine).
+
+**4-bit options.** The model's routed experts are stored in native 4-bit (MXFP4), so a 4-bit file is close to the
+original, and every one is 445 to 500 GB. About 330 to 390 GB of that is not the lookup table, five to six times our
+memory. Limit from the SSD (4,300 MiB/s, section 1.5 of `qwen3.8-flash-next-research.md`): **under 1 tok/s**, my
+estimate. Download about 10 to 12 hours each. Disk after the queued downloads: about 900 GB free, room for one.
+
+| Option | Size | Engine | Notes |
+|---|---|---|---|
+| `unsloth/DeepSeek-V4.1-Flash-1017-GGUF` UD-Q4_K_XL + `AtomicChat` LoRA (`lora/DeepSeek-V4.1-Flash-1017-Uncensored-LoRA.gguf`, 0.5 GB) | 501 GB | Mainline (Unsloth's files, AtomicChat tested on master) | Run with `--lora-scaled <file> 2.0`. LoRA measured only on UD-Q2_K_XL (refusals 0%, MMLU +0.55, 20/20 tool calls); card says it works on any file of about 2 bits or more. Keeps a clean base model too. |
+| `mrfakename/DeepSeek-V4.1-Flash-1017-abliterated-GGUF` Q4_K_M (ungated; same files at `AI-SecurityAgent`, gated copy at `Figgledbottom`) | 445 GB | Card says a fork (vcruz305, PR #28696, before mainline support); may not load on our build | Q8_0: refusals 97 to 4 out of 100. At Q4_K_M about 29% of the attention edit is lost, so it refuses more. Has a rank-2 LoRA for other files. |
+| `pqhaz/DeepSeek-V4.1-Flash-1017-heretic-GGUF` Q6_K | 457 GB | Fork (vcruz305 `runtime/deepseek41`) + its own chat template | Not 4-bit but about the same size (experts stay MXFP4). Q6_K vs Q8_0 KLD 0.0149. |
+| Nearest below 4-bit: `AtomicChat` Q2_K (3.58 bits) 335 GB, mainline, KLD 0.10, MMLU unchanged; `orcarouter` Mix-256G (3.36 bits on experts) 346 GB, KLD 0.05, needs unmerged PR #30817 | 335 to 346 GB | see left | 200 to 236 GB without the lookup table, still three to four times our memory. |
+| Skip: `Adolphsson/DeepSeek-V4.1-Flash-UNCENSORED-GGUF` Q4_K_M 426 GB | | | Built from the older V4.1 Flash, not 1017. |
+
 ## Warnings
 
 - These are community edits, not releases by the model makers.
