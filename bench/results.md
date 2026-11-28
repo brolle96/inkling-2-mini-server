@@ -744,3 +744,37 @@ adds an event per node, so the absolute times are too high, the shares are what 
 
 About 4,000 real launches per written token. The hyper-connection machinery (two mixes per layer over four
 streams: norm, down and up matrix, gate, inject, combine, adds) is the largest part and the first thing to merge.
+
+## 2026-11-28 21:25 to 21:40, Qwen3.8-Flash-Next 4-bit file (UD-Q4_K_XL) in TokenWing on ROCm
+
+The 4-bit file: parts 1 to 3 downloaded and checked against the publisher's SHA-256 values (all OK); part 4 is the
+same 4-bit lookup table we already had. Formats: expert input matrices Q4_K (47 layers) and Q5_K (layer 2), expert
+output matrices Q5_1 (43 layers) and Q8_0 (5 layers), everything else Q8_0. One layer's experts are 1.5 to 1.9 GiB.
+
+Prepared for TokenWing as two files (`/ai/models/Qwen3.8-Flash-Next-UD-Q4_K_XL/prep-tokenwing.sh`): merge the four
+parts, split so that the lookup table is alone in file 2, repack file 1
+(`...UD-Q4_K_XL.tokenwing-00001-of-00002.gguf`, 82.5 GB; read-back check: all tensor bytes identical). File 2 is a
+link to the table, so another table can replace it without repacking.
+
+All rows: 8K context, 12 threads, profile `full` plus `--moe-stream-hip-mmvq 1 --moe-stream-hc-silu 1
+--moe-stream-hc-q8 1 --moe-stream-hip-sync 1`, short prompt, 256 tokens written. The time columns are TokenWing's
+own accounting for the last run (`--moe-stream-timing 1`); they overlap.
+
+| Setup | Read | Write | Card busy, ms | Processor, ms | Disk wait, ms | Expert picks served by memory / card / disk |
+|---|---|---|---|---|---|---|
+| AMD alone, automatic: 4 whole layers + pool of 23 experts per layer | 96 | 21.6 to 21.8 | 31.6 | 20.7 | 0.94 | 54.0% / 44.3% / 1.69% |
+| AMD alone, no whole layers: pool of 66 experts per layer (`--moe-stream-gpu-layers 0`) | 99 | 23.7 | 32.7 | 15.5 | 1.17 | 35.6% / 63.0% / 1.41% |
+| Both cards: the 1660 runs layers 46 and 47, AMD pool of 75 per layer | 109 | 23.1 | 32.6 | 13.5 | 0.50 | 32.9% / 66.3% / 0.85% |
+| Both cards, look 1 layer ahead (`--moe-stream-lookahead 1`) | 110 | **24.1** | 28.9 | 13.5 | 0.55 | 33.3% / 66.0% / 0.73% |
+
+- System memory holds 322 of the 512 experts per layer (41 GiB of pools); the rest comes from the SSD when picked.
+  Only 0.7 to 1.7% of the picks need the disk, about 43 MiB per token, and the waiting is about 1 ms per token.
+  So streaming from the SSD costs almost nothing here.
+- The card is busy 29 to 33 ms per token in every setup, as with the 3-bit file. The card side under ROCm sets
+  the speed for both files.
+- A pool of most-used experts on the card serves more picks than whole layers do (63% against 44%).
+- The 1660 is worth little so far (23.7 alone against 23.1 to 24.1 with it; differences of 1 tok/s are within the
+  run-to-run spread). It does halve the picks that need the disk.
+- The answers are the same code as with the 3-bit file on this test prompt.
+
+Not done: plain llama.cpp with the 4-bit file, longer context, long prompts, the 8-bit lookup table.
