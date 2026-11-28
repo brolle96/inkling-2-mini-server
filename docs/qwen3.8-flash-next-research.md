@@ -138,10 +138,74 @@ What this means for us (my reading): the lookup table stays on disk, so what cou
 UD-Q3_K_XL would need about 57,900 MiB in memory and UD-IQ4_XS about 61,900 MiB, against about 67,000 MiB that we
 have. A better file may still fit, at the cost of a 6 to 10 GB bigger download (about two hours for the whole file).
 
+**Check of the two model cards (both pages fetched a second time, directly):** the numbers above are on the pages.
+
+- Inkling 2 Mini card (released 20 November 2026): DeepSWE v1.1 48.2, SWE-bench Verified (bash only) 79.2,
+  SWE-bench Pro v2 Hard 77.9, Multilingual (bash only) 73.7, Terminal Bench v2.1 71.6, Vibe Code Bench 77.9. The
+  same card gives Qwen3.8-27B: DeepSWE 42.2, Verified 77.8, Terminal Bench v2.1 73.0. Flash-Next is not on that card.
+- Qwen3.8-Flash-Next card: DeepSWE 1.1 58.7, SWE-bench Pro 62.5, Multilingual 81.0, NL2Repo-Bench 48.1,
+  LiveCodeBench v6 91.9. It calls the model an "experimental preview" of the Qwen4 architecture.
+- The Qwen card states "125B with 6B activated, plus 51B n-gram embedding and 4B MTP". The MTP part is a built-in
+  draft head for faster writing. **Our file has no MTP tensors** (checked in the tensor list of section 1.1). Open
+  question: does a separate file with that head exist, and does llama.cpp use it for this model?
+- Publisher's sampling: with thinking, temperature 1.0, top-p 0.95, top-k 20, presence penalty 0. Without thinking,
+  temperature 0.7, top-p 0.8, top-k 20, presence penalty 1.5.
+- Publisher's thinking switches: `enable_thinking` (send `chat_template_kwargs: {"enable_thinking": false}` to turn
+  it off), `preserve_thinking`, and `reasoning_effort` with the levels xhigh, medium and low.
+
 Sources: thinkingmachines.ai/model-card/inkling-2-mini, huggingface.co/Qwen/Qwen3.8-Flash-Next,
 unsloth.ai/docs/models/qwen3.8-next, huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF,
 huggingface.co/bartowski/Qwen3.8-Flash-Next-GGUF, huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF,
 huggingface.co/ggml-org/Inkling-2-Mini-GGUF, news.ycombinator.com/item?id=49953495, arxiv.org/html/2610.20353v1.
+
+### 2.2 A coding test for the two models
+
+There is no test with published scores for both models that we could repeat at home. So the plan is to compare the
+two models with each other on the same tasks.
+
+Recommended:
+
+- **Main test: Aider Polyglot run through Harbor with OpenCode as the agent.** 225 tasks in 6 languages; unit tests
+  decide pass or fail. Harbor runs OpenCode in a container, so tool calling is tested the way it is used every day.
+  A slow model needs an estimated 6 to 10 minutes per task, so all 225 tasks would take 22 to 37 hours. A fixed
+  sample of 100 tasks takes about 10 to 17 hours. Inkling is about four times faster and can run all 225.
+- **Quick check (under 1 hour):** the same setup with one "hello world" task and then 5 tasks. It shows that the
+  endpoint, tool calls, time limits and context size work before the long run.
+- **Option:** SWE-bench Verified Mini (50 tasks in real Python projects), 13 to 25 hours for the slow model. With
+  only 50 tasks it shows big gaps only.
+
+Outline of the commands (adapted from a Harbor example for another setup; not a tested recipe for llama.cpp):
+
+    uv tool install --upgrade harbor
+    harbor datasets list
+    harbor run -d <aider polyglot name> -a opencode -m openai/<preset name> \
+      --ae "OPENAI_API_KEY=<key>" --ae "OPENAI_BASE_URL=http://<server>:<port>/v1" \
+      -n 1 -l 100 --timeout-multiplier 4
+    harbor view ./jobs
+
+How sure a result is (the agent's own calculation): with 225 tasks the error bar is about ±6.5 points, with 100
+tasks about ±10, with 50 tasks about ±14. One run can differ from the next by 2 to 6 points even with the same
+settings. So a gap under about 7 to 10 points is a tie. Compare task by task, and repeat the fast model.
+
+Tests that do not fit: Terminal-Bench (over 40 hours, needs 50 to 150K context per step), LiveCodeBench (no tools,
+18 to 37 hours), SWE-bench Pro and DeepSWE (far too big).
+
+Pitfalls with llama.cpp as the backend:
+
+- Harbor's time limits assume fast cloud models: raise them.
+- A prompt longer than the context gives an error (HTTP 400). OpenCode's own system prompt is large.
+- Thinking can eat the time budget: cap it with `--reasoning-budget` and keep one fixed setting per model.
+- Count tasks that failed on tool-call format separately from tasks the model got wrong.
+- Set each model's recommended sampling (the server default temperature is 0.8). Keep the prompt cache on.
+- Fix the task list (`-i` / `-x`), because it is not known whether `-l 100` picks the same tasks each run.
+
+One conflict between the agents, now settled: this agent found nothing under the name "Inkling 2 Mini", but the
+model card exists (see the check at the end of section 2.1). Its statement "no test has published scores for both
+models" is therefore wrong for DeepSWE 1.1 and Multilingual; the advice to compare the two at home still holds.
+
+Sources: docs.harborframework.com (quick start, run-a-job), vercel.com/docs/ai-gateway/coding-agents/harbor.md,
+aider.chat/docs/leaderboards, hal.cs.princeton.edu/swebench_verified_mini, mini-swe-agent.com,
+arxiv.org/html/2602.07150v2 (run-to-run variation).
 
 ### 2.6 Other engines
 
