@@ -53,6 +53,12 @@ size 6,144; tokenizer type `qwen35`; chat template of 9,993 characters with imag
 - **A built-in recorder:** the variable `LLAMA_MOE_CACHE_TRACE` writes down which experts every token chose, "for a
   simulator of the cache". With it we can measure ourselves how often experts repeat, and which cache size pays off.
 
+- **Chat template in the file** (read, not run): it carries a note "Unsloth fixes - developer role, merged system
+  messages, tool calling". Tool calls use the form `<tool_call><function=name><parameter=key>value</parameter>
+  </function></tool_call>`. Thinking is on by default (`<think>`). The template knows three switches:
+  `enable_thinking` (false turns thinking off), `reasoning_effort` (a low setting adds "keep your thinking brief"
+  to the system text) and `preserve_thinking`.
+
 ### 1.3 Memory arithmetic (my calculation, not measured)
 
 | | MiB |
