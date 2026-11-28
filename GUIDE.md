@@ -1,0 +1,538 @@
+# ai-server: llama.cpp GPU Inference Setup Guide
+
+> Machine: `ai-server` (SSH alias) · Fedora 45 · Last updated: 2026-11-28 (see **§6 Performance Work Log** for the latest work)
+>
+> All llama.cpp flags in this guide were verified against **this** checkout (fresh clone,
+> commit `8e23278c7`). Upstream references live in the repo: `docs/multi-gpu.md`,
+> `docs/moe-cache.md`, `docs/build.md`, `docs/models.md`.
+
+---
+
+## 1. Hardware & System Overview
+
+| Component | Detail | Notes for llama.cpp |
+|---|---|---|
+| CPU | Intel Core i5-14600KF — 14 cores (6P+8E), 20 threads, up to 5.3 GHz | Strong CPU; OpenBLAS backend useful for offloaded layers / small models |
+| RAM | 46 GB (+8 GB zram swap) | Plenty for mmap'ing large GGUFs and CPU inference |
+| GPU 1 | **NVIDIA GeForce GTX 1660 SUPER** — 6 GB VRAM, Turing (sm_75 / compute 7.5) | CUDA backend. Small VRAM: good for KV-cache-heavy small models or as secondary device |
+| GPU 2 | **AMD Radeon RX 6950 XT** — 16 GB VRAM, RDNA2 (**gfx1030**) | Primary compute card. Works via **HIP/ROCm** or **Vulkan** (RADV) |
+| Disk | 1.8 TB NVMe, LVM, XFS — root LV **extended to full 1.9 TB** | Models live under `/ai` |
+| OS | Fedora 45, kernel 7.2.11-300.fc45.x86_64 | Secure Boot **disabled** (no MOK signing needed for kernel modules) |
+
+Total pooled VRAM (NVIDIA + AMD): **~22 GB**.
+
+---
+
+## 2. Installed Software Stack
+
+### 2.1 NVIDIA driver (RPM Fusion)
+- `akmod-nvidia` **620.73.04** + `xorg-x11-drv-nvidia-cuda` (userspace, incl. `nvidia-smi`)
+- Kernel module auto-rebuilds via **akmods** on kernel updates
+- `nouveau` blacklisted: `/etc/modprobe.d/blacklist-nouveau.conf` + regenerated initramfs
+- Verified: `nvidia-smi` OK, survives reboot
+
+> If a future kernel boots without NVIDIA: `sudo akmods && sudo dracut --force && reboot`.
+
+### 2.2 CUDA Toolkit 13.5
+- Installed from **local repo RPM** `cuda-repo-fedora44-13-5-local` (matches driver's CUDA 13.5 UMD)
+- Location: `/usr/local/cuda-13.5`, symlinks `/usr/local/cuda` and `/ai/cuda`
+- `nvcc` on PATH via `/etc/profile.d/cuda.sh`
+- Verified with a device-query test binary: `GTX 1660 SUPER, sm_75, 5758 MB`
+
+> Pitfall history: `rpm -i` of the repo RPM fails with `NOKEY` (GPG key not imported).
+> Use `sudo dnf install ./cuda-repo-*.rpm` instead — it tolerates the skipped check.
+
+### 2.3 ROCm / HIP 7.2 (native Fedora packages — no amdgpu-install hack)
+- `rocm-hip-devel`, `hipcc` (clang 22 ROCm), `hipblas-devel`, `rocblas-devel`, `rocminfo`, `rocm-smi`
+- HIP lives in `/usr` (NOT `/opt/rocm` like AMD's installer) → build with `-DROCM_PATH=/usr`
+- `/etc/profile.d/rocm.sh`:
+  ```bash
+  export HIPCC_COMPILE_FLAGS_APPEND="-O3 --offload-arch=gfx1030"
+  export HIPCC_LINK_FLAGS_APPEND="-lamdhip64"
+  export HIP_PATH=/usr
+  ```
+- Verified: test binary reports `RX 6950 XT (16368 MB, gfx1030)`; `rocminfo` sees the gfx1030 agent
+
+> Fedora quirk: `hipcc` does **not** link `-lamdhip64` automatically (the profile script fixes
+> manual compiles; llama.cpp's CMake links explicitly so builds are unaffected).
+
+### 2.4 Vulkan
+- Distro drivers: RADV (Mesa) for AMD, NVIDIA's Vulkan driver
+- Build deps: `vulkan-headers`, `vulkan-loader-devel`, `vulkan-tools`, `glslc` (shaderc),
+  `glslang` (glslangValidator), `spirv-headers-devel`, `spirv-tools-devel`
+- Verified: `vulkaninfo --summary` lists both GPUs
+
+> Pitfall history: cmake configure fails with "SPIRV-Headers not found" unless
+> `spirv-headers-devel` + `glslang` are installed. On Fedora the SPIRV-Headers cmake config
+> lives in `/usr/share/cmake/SPIRV-Headers`.
+
+### 2.5 CPU toolchain
+- gcc/g++ **16.2.1**, cmake **4.3.0**, make, git
+- `openblas-devel` → GGML_BLAS backend
+- **ccache 4.13.6** — wired into the build automatically (cmake picks it up via
+  `/usr/lib64/ccache`); first build populated the cache (490 objects), rebuilds after
+  `git pull`/reconfigure are dramatically faster
+
+### 2.6 Infrastructure fixes done along the way
+- **LVM**: root LV extended 15 GB → 1.82 TiB online (`lvextend -l +100%FREE` + `xfs_growfs /`).
+  A transient `df` mis-report right after growfs is normal.
+- **zstd/libzstd skew**: `zstd` 1.5.7 binary vs `libzstd` 1.6.0 broke `dracut`; fixed by
+  `dnf update zstd`. (This silently breaks initramfs regeneration for kernel updates — watch for it.)
+
+---
+
+## 3. llama.cpp Builds
+
+Repo: `/ai/llama.cpp` (commit `8e23278c7` at build time).
+Build script: `/ai/build-all.sh`, log: `/ai/build-all.log`.
+
+### 3.1 The four variants
+
+| Build dir | Backends | Devices seen | Use case |
+|---|---|---|---|
+| `build-cuda-vulkan` | CUDA + Vulkan + BLAS | `CUDA0` (1660S), `Vulkan0` (1660S), `Vulkan1` (6950 XT), BLAS | **Both GPUs, one model** (~22 GB pooled) |
+| `build-cuda` | CUDA + BLAS | `CUDA0` (1660S) | NVIDIA-only benchmarking / dedicated NVIDIA serving |
+| `build-vulkan` | Vulkan + BLAS | `Vulkan0` (1660S), `Vulkan1` (6950 XT) | AMD-only via Vulkan (simplest AMD path) |
+| `build-hip` | HIP + BLAS | `ROCm0` (6950 XT) | AMD-only via ROCm (note: lists as **ROCm0**) |
+
+Binaries: `<build-dir>/bin/llama-server` (also `llama-cli`, etc. if you add `--target` or build all).
+
+### 3.2 Why there is no single CUDA+HIP build
+
+> **Update 2026-11-28:** this applies to *static* builds only. A dynamic-backend build
+> (`-DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON`) loads CUDA and HIP together; see §6.3.
+
+llama.cpp's HIP backend **reuses the ggml-cuda sources** (hipified) and defines `GGML_USE_CUDA`
+itself. Both `libggml-cuda.a` and `libggml-hip.a` therefore export the same symbol
+`ggml_backend_cuda_reg`, and the *static* backend registration in `ggml-backend-reg.cpp` only
+has a `GGML_USE_CUDA` path (HIP is otherwise registered only via the dynamic loader, which is
+inactive with `BUILD_SHARED_LIBS=OFF`). Result: in one static binary the linker picks the real
+CUDA backend and the AMD card disappears. Hence: **CUDA+Vulkan** for the pooled-VRAM single
+binary, or separate per-GPU builds.
+
+### 3.3 Build commands (what build-all.sh runs)
+
+```bash
+cd /ai/llama.cpp
+source /etc/profile.d/cuda.sh /etc/profile.d/rocm.sh
+
+COMMON="-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+        -DGGML_BLAS=ON -DGGML_BLAS_VENDOR=OpenBLAS"
+
+# 1) CUDA + Vulkan  → both GPUs in one binary
+cmake -B build-cuda-vulkan $COMMON \
+  -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 \
+  -DGGML_VULKAN=ON
+cmake --build build-cuda-vulkan --config Release -j20 --target llama-server
+
+# 2) CUDA only      → NVIDIA
+cmake -B build-cuda $COMMON \
+  -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75
+cmake --build build-cuda --config Release -j20 --target llama-server
+
+# 3) Vulkan only    → both GPUs via Vulkan
+cmake -B build-vulkan $COMMON -DGGML_VULKAN=ON
+cmake --build build-vulkan --config Release -j20 --target llama-server
+
+# 4) HIP only       → AMD via ROCm
+cmake -B build-hip $COMMON \
+  -DGGML_HIP=ON -DROCM_PATH=/usr -DCMAKE_HIP_ARCHITECTURES=gfx1030
+cmake --build build-hip --config Release -j20 --target llama-server
+```
+
+### 3.4 Build options explained against this hardware
+
+| Option | Value here | Why |
+|---|---|---|
+| `CMAKE_BUILD_TYPE=Release` | Release | `-O3 -DNDEBUG`; inference performance depends on it |
+| `BUILD_SHARED_LIBS=OFF` | OFF | Static binaries: self-contained, no LD_LIBRARY_PATH games; required for the static backend registration to work as described above |
+| `GGML_CUDA=ON` | ON | Enables NVIDIA backend |
+| `CMAKE_CUDA_ARCHITECTURES=75` | **75** | GTX 1660 SUPER = Turing = compute capability **7.5**. Compiling ONLY for sm_75 (instead of the CUDA default multi-arch fat binary) cuts build time and binary size massively. If you ever change the NVIDIA card, update this (`nvidia-smi --query-gpu=compute_cap --format=csv`) |
+| `GGML_HIP=ON` | ON (build-hip) | Enables AMD ROCm backend |
+| `ROCM_PATH=/usr` | /usr | Fedora packages ROCm into `/usr`, not AMD's usual `/opt/rocm` |
+| `CMAKE_HIP_ARCHITECTURES=gfx1030` | **gfx1030** | RX 6950 XT = Navi 21 = **gfx1030**. Restricting to it avoids compiling kernels for every AMD arch (huge time saver). Verify with `rocminfo | grep gfx` |
+| `GGML_VULKAN=ON` | ON (2 builds) | Vulkan backend; the only way to reach BOTH GPUs from one static binary. No arch flag needed — shaders compile to SPIR-V, driver JITs at runtime |
+| `GGML_BLAS=ON` + `GGML_BLAS_VENDOR=OpenBLAS` | ON | CPU matrix-multiply acceleration via OpenBLAS; benefits CPU-offloaded layers and CPU-only runs on the 14-core i5 |
+| `GGML_CUDA_FA_QUANTS` | *(default)* | Default already includes **q8_0-q8_0** (plus q4_0, f16, bf16, f8_e4m3 pairs). Same list controls the hipified FlashAttention kernels in the HIP build. Only change it for asymmetric KV types (e.g. `q8_0-q4_0`), else those combos fall back to f16-f16 FA kernels with a warning |
+| `-j20` | 20 | Matches the 20 hardware threads |
+
+**Q8_0 needs no build flags at all** — model weights Q8_0 is always compiled in, and Q8_0
+KV-cache is a *runtime* choice (`-ctk q8_0 -ctv q8_0`, see below).
+
+---
+
+## 4. Running llama.cpp
+
+### 4.1 Primary use case: one model across both GPUs (~22 GB)
+
+Use `build-cuda-vulkan` and **pin devices explicitly**:
+
+```bash
+/ai/llama.cpp/build-cuda-vulkan/bin/llama-server \
+  -m /ai/models/your-model-q8_0.gguf \
+  --device CUDA0 --device Vulkan1 \
+  -ngl 99 -sm layer \
+  -ctk q8_0 -ctv q8_0 -fa on \
+  -c 8192 --host 0.0.0.0 --port 8080
+```
+
+- `--device CUDA0,Vulkan1` — NVIDIA via CUDA (fastest path for it) + AMD via Vulkan.
+  **Important**: Vulkan also sees the NVIDIA card (`Vulkan0`); without pinning, the same
+  physical GPU would be double-booked and thrash.
+- `-ngl all` (or `999`) — offload as much as possible to the GPUs; `auto` is the default.
+- `-sm layer` — **pipeline parallelism**: each GPU holds a contiguous slice of layers and the
+  KV cache of layer *l* lives on the GPU that owns layer *l*. This is the default and the only
+  sensible choice here:
+  - `-sm tensor` is **experimental** and **not implemented for MoE architectures** (your
+    35B-A3B is MoE) → it would fail with *"LLAMA_SPLIT_MODE_TENSOR not implemented for
+    architecture '...'".*
+  - `-sm row` is deprecated and superseded by `tensor`.
+  - `-sm none` confines the model to one GPU (`--main-gpu`).
+- `--fit` is **on by default**: unset args are auto-fitted to device memory.
+- `-ts/--tensor-split` (e.g. `3,1`) overrides the automatic proportional-to-free-memory
+  split; values follow the order of `--device`.
+- Cross-GPU splits cost PCIe hops between the cards — expect sub-linear scaling.
+  **If a model fits in the AMD's 16 GB alone, single-GPU is usually faster.**
+
+### 4.2 Q8_0 KV-cache (your planned config)
+
+```
+-ctk q8_0 -ctv q8_0     # quantize Key/Value cache to Q8_0 (halves KV memory, ~0.5–1% quality loss)
+-fa on                  # FlashAttention (default: auto) — required for quantized-KV benefit
+```
+
+Applies per run, not per build. The q8_0-q8_0 FA kernels are compiled in (see §3.4).
+
+### 4.3 The router script: `/ai/models/run-server`
+
+The recommended entry point. It starts the **model-router** (multi-model server) on port
+**9931**, reads the preset file `/ai/models/models.ini`, and picks the right prebuilt binary
+and device list per mode.
+
+```bash
+cd /ai/models
+./run-server            # default: BOTH GPUs — NVIDIA via CUDA + AMD via Vulkan
+./run-server cuda       # NVIDIA GTX 1660 SUPER only (CUDA backend)
+./run-server vulkan     # AMD RX 6950 XT only (Vulkan/RADV backend)
+./run-server hip        # AMD RX 6950 XT only (ROCm/HIP backend)
+```
+
+| Mode | Binary | `--device` | Cards used |
+|---|---|---|---|
+| *(default)* | `build-cuda-vulkan/bin/llama-server` | `CUDA0,Vulkan1` | NVIDIA (CUDA) + AMD (Vulkan) |
+| `cuda` | `build-cuda/bin/llama-server` | `CUDA0` | NVIDIA |
+| `vulkan` | `build-vulkan/bin/llama-server` | `Vulkan1` | AMD |
+| `hip` | `build-hip/bin/llama-server` | `ROCm0` | AMD |
+
+Notes:
+- In the default mode the **NVIDIA card appears twice** in the Vulkan backend's device list
+  (`Vulkan0` = NVIDIA, `Vulkan1` = AMD). The script pins `CUDA0,Vulkan1` on purpose so the
+  same physical GPU is never double-booked.
+- `--split-mode layer` is passed explicitly (it is also the upstream default).
+- **Auth**: the API key lives in `/ai/models/api-keys.txt` and is exported as
+  `LLAMA_API_KEY` — the router does **not** forward `--api-key-file` to the per-model child
+  servers, only the environment is inherited. Do not also pass `--api-key-file` (both
+  handlers append, so keys would accumulate instead of being replaced).
+- Presets are loaded on demand: request a model by its alias, e.g.
+  `{"model": "Qwen-35b"}`. `load-mode = none` keeps a model unloaded until requested.
+
+Models on this box (`/ai/models/`):
+
+| Preset alias | File |
+|---|---|
+| `Qwen-35b`, `Qwen-35b-long` | `Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` |
+| `Qwen-35b-uncensored`, `Qwen-35b-unc-long` | `Qwen3.6-35B-A3B-uncensored-heretic-Q4_K_M.gguf` |
+| `Ornith 1.5-35B` | `Ornith-1.5-35B-Abliterated-Q4_K_M.gguf` |
+
+### 4.4 Per-GPU benchmarks
+
+```bash
+# AMD via HIP
+/ai/llama.cpp/build-hip/bin/llama-server -m model.gguf -ngl all --device ROCm0 ...
+# AMD via Vulkan
+/ai/llama.cpp/build-vulkan/bin/llama-server -m model.gguf --device Vulkan1 -ngl all ...
+# NVIDIA only
+/ai/llama.cpp/build-cuda/bin/llama-server -m model.gguf -ngl all --device CUDA0 ...
+```
+
+Worth testing: for RDNA2, Vulkan has recently been as fast or faster than HIP in llama.cpp —
+benchmark both on your actual models and keep the winner as the daily driver.
+
+### 4.5 The `--cpu-moe` setup used by the presets
+
+> **Superseded 2026-11-28:** the presets in `models.ini` no longer set `cmoe` or `moe-cache-*`
+> (measured to halve speed on the Qwen models; see the header of `models.ini`). Kept for reference.
+
+The presets set `cmoe = on` (`--cpu-moe`): the MoE **expert weights stay in host RAM** and
+only the attention/shared parts are offloaded. That is why the VRAM figures stay modest:
+
+| Mode | Model buffer on GPU | MoE cache on GPU |
+|---|---|---|
+| default (CUDA+Vulkan) | layers 0–10 → CUDA0, 11+ → Vulkan1 | CUDA0 511 MiB + Vulkan1 1486 MiB |
+| `vulkan` (AMD only) | Vulkan1 1921 MiB | Vulkan1 1999 MiB |
+| `hip` (AMD only) | ROCm0 1921 MiB | ROCm0 1999 MiB |
+
+`--moe-cache-mib 2000` caches the hottest experts in device memory (split among the GPUs
+like the layers); `--moe-cache-cpu-share 0.95` computes 95 % of cache misses on the CPU
+instead of uploading them (faster when host RAM reads beat PCIe uploads).
+`docs/moe-cache.md` ships `scripts/moe-cache-tune.py` to tune these two numbers empirically.
+
+> **Correction 2026-11-28:** the claim below is wrong. `mem_info_vram_used` does show Vulkan (RADV)
+> allocations while the card is awake. It read low because the card had runtime-suspended and moved its
+> VRAM contents into system RAM (see §6.9).
+>
+> Monitoring note: `rocm-smi` shows AMD VRAM for the **HIP** path (34 % used), but the
+> **Vulkan** path is not reflected in `rocm-smi` nor in
+> `/sys/class/drm/card1/device/mem_info_vram_used` (RADV allocations are not accounted
+> there). Use llama.cpp's own `-lv 4`/`-lv 5` output (`<dev> model buffer size`,
+> `<dev> MoE cache size`) to confirm placement.
+
+---
+
+## 5. Maintenance Cheat Sheet
+
+| Task | Command |
+|---|---|
+| Update llama.cpp & rebuild | `cd /ai/llama.cpp && git pull && /ai/build-all.sh` (ccache makes this fast) |
+| NVIDIA driver after kernel update | usually automatic (akmods); else `sudo akmods && sudo dracut --force && reboot` |
+| Check NVIDIA | `nvidia-smi` |
+| Check AMD | `rocm-smi` · `rocminfo \| grep gfx` |
+| Check Vulkan devices | `vulkaninfo --summary` |
+| ccache stats | `ccache -s` |
+| CUDA version | `/usr/local/cuda/bin/nvcc --version` (13.5) |
+
+### Known pitfalls on this box (all currently fixed)
+1. `dracut` fails if `zstd` binary and `libzstd` versions diverge → keep `zstd` updated.
+2. `rpm -i` of NVIDIA's CUDA repo RPM fails with `NOKEY` → install it with `dnf`.
+3. Fedora `hipcc` needs `-lamdhip64` (handled by `/etc/profile.d/rocm.sh`).
+4. CUDA+HIP cannot coexist in one **static** llama-server binary (§3.2).
+5. Vulkan builds need `spirv-headers-devel` + `glslang` beyond the obvious vulkan packages.
+
+---
+
+## 6. Performance Work Log
+
+> This section is the running record of tuning work on this box. Newest status first, then the details.
+> All speeds are tokens per second: **read** = taking in the prompt, **write** = producing text.
+> Raw numbers and the test scripts live in the project folder on the Mac (`bench/results.md`, `bench/bench.py`,
+> `bench/bench_chat.py`, `bench/start-test.sh`).
+
+### 6.1 Status at a glance (2026-11-28)
+
+| Item | State |
+|---|---|
+| Main server (`run-server`, port 9931, `models.ini`) | **Unchanged.** Still the original build and presets. Inkling there still writes at ~14 tok/s. |
+| Inkling 2 Mini on a test build, both cards | **Works.** Read 578–943, write 46–62 depending on layout (was 65 / 14). Best so far: `llama.cpp-fusion` + our short-conv patch. |
+| Goal | Custom software for this machine for maximum speed. Realistic target on the RX 6950 XT: ~90–115 write, ~1,800–2,200 read (analysis, not yet reached). |
+| Baseline rule | Inkling 2 Mini is the minimum coding quality. Weaker models and 3-bit Inkling files are out. |
+| Qwen3.8-Flash-Next | Download in progress to `/ai/models/Qwen3.8-Flash-Next-UD-IQ3_XXS/` (83.6 GB, line speed 12 MB/s). Not tested yet. |
+| DeepSeek V4.1 Flash 1017 | Skipped: smallest file is 233 GB, expected 2–4 tok/s here. |
+
+### 6.2 Why Inkling 2 Mini was slow
+
+- The file `Inkling-2-Mini-UD-Q4_K_M.gguf` (16.6 GB) stores the expert weights of layers 0–19 in **NVFP4** with per-expert
+  `.scale` tensors: 40 tensors, 10,935 MiB, 69% of the file. That is the model's native format, so it is lossless for
+  that part. Layers 20–23 experts are Q5_K / Q8_0; attention, embeddings and output are Q8_0.
+- llama.cpp commit `a38695013` (PR #28898, merged 2026-11-27, eight commits before our build `8e23278c7`) made the
+  **Vulkan backend reject every matmul whose weight has a quant scale** (`ggml-vulkan.cpp`:
+  `if (ggml_get_src_scale(op, 0)) return false;`). So on the AMD card all NVFP4 experts fell back to the CPU and were
+  computed from DDR4 RAM (~1.5 GB of weights read per token). Result: read 65, write 14.
+- It was **not** a hardware limit. A build from before that commit is not an option either: that older code has no
+  support for the `.scale` tensors in this file.
+- Fix: PR #29791 ("vulkan: add fp8 and scaled matmul support", still open upstream on 2026-11-28).
+
+### 6.3 Test copies of llama.cpp on this server
+
+All are separate from `/ai/llama.cpp`, which is untouched. They are git worktrees of the same repository.
+
+| Path | Contents | Builds |
+|---|---|---|
+| `/ai/llama.cpp-vkfix` (branch `test-vkfix`) | `8e23278c7` + PR #29791 | `build-cuda-vulkan/` static CUDA+Vulkan (`llama-server`, `test-backend-ops`); `build-dl/` dynamic backends: CUDA + **HIP** + Vulkan in one process |
+| `/ai/llama.cpp-fusion` (branch `test-fusion`) | the above + upstream #33186 (tau expand) + commits `935b36b99` and `750346131` from closed draft PR #33116 (Vulkan fusions for Inkling) + **our own patch** (uncommitted in the working tree; saved as `patches/0001-vulkan-fuse-short-conv-with-in-place-state.patch` in the project folder on the Mac) | `build-cuda-vulkan/` static CUDA+Vulkan |
+
+Build notes:
+
+- Static builds use the same options as `build-all.sh` (§3.3).
+- The dynamic build needs: `-DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON`
+  plus `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DGGML_HIP=ON -DROCM_PATH=/usr -DCMAKE_HIP_ARCHITECTURES=gfx1030 -DGGML_VULKAN=ON`.
+  `GGML_NATIVE` must be off with `GGML_BACKEND_DL`. This **does** give CUDA and HIP in one program (devices `CUDA0`,
+  `ROCm0`, `Vulkan0`, `Vulkan1`), which corrects §3.2: the symbol clash only applies to static builds.
+- Applying PR #33116 onto our tree gave two conflicts, resolved by hand: keep the new push-constant structs in
+  `ggml-vulkan-push-constants.h`; keep the existing `max_nmse_err()` override in `tests/test-backend-ops.cpp`.
+- Self-checks passed on `Vulkan1`: `test-backend-ops test -b Vulkan1 -o MUL_MAT_ID` (1292 OK, 0 failed) and the
+  fusion tests DEPTH_MIX, LOOP_CTRL, SHORT_CONV, L2_CLIP, SITU (116 OK, 0 failed).
+- The temporary test server listens on `127.0.0.1:9941` only and is stopped after each test.
+
+### 6.3a Project repository (git)
+
+Since 2026-11-28 the project folder on the Mac is a git repository (branch `main`; not yet on GitHub). It holds:
+
+- `GUIDE.md` — a mirror of this file. This file on the server stays the one that is edited;
+  `scripts/pull-from-server.sh` copies it (and `models.ini`, `run-server`, `build-all.sh`) into the repository.
+- `bench/` — the test scripts and `results.md`.
+- `patches/` — the llama.cpp changes as patch files on top of one upstream commit (`patches/BASE`), in the order
+  given in `patches/README.md`: three upstream pieces (PR #29791, PR #33186, PR #33116) and our own patch.
+- `scripts/make-llama-tree.sh /ai/new-folder` — recreates the patched tree on this server from those patches.
+  Verified 2026-11-28: the rebuilt tree is identical to `/ai/llama.cpp-fusion` (same git tree hash).
+
+The API key file, model files and the server's address are deliberately not in the repository.
+
+### 6.4 Running Inkling on both cards
+
+Inkling has 24 real layers, but layers 6–17 run three times per token. llama.cpp splits it over 49 "slots" in the order
+of `--device`; slots 24–47 are the repeat passes and share the weights of layers 6–17. Therefore:
+
+- The **NVIDIA card must be listed first** and can only hold the non-looped layers 0–5. The AMD card keeps the loop.
+- `--device CUDA0,Vulkan1 -ts N,(49-N)` puts the first N layers on the NVIDIA card. Example: `-ts 6,43`.
+- Do not move tail layers with `-ot`: it moves weights but leaves their caches behind (much slower).
+- The 6.6 GB `cudaMalloc` failure seen earlier is upstream issue #32910 (copies of looped experts); it does not occur
+  once the experts live on the cards.
+
+Example (fixed build, 4 layers on NVIDIA, 131K context):
+
+```bash
+/ai/llama.cpp-fusion/build-cuda-vulkan/bin/llama-server -m /ai/models/Inkling-2-Mini-UD-Q4_K_M.gguf \
+  --device CUDA0,Vulkan1 -ts 4,45 -ngl all --split-mode layer -c 131072 \
+  -ctk q8_0 -ctv q8_0 -fa on --load-mode none -t 6 -tb 20 -b 512 -ub 512 --jinja --parallel 1
+```
+
+### 6.5 Measured results (fixed prompt of 2,330 tokens, 256 tokens written, temperature 0)
+
+Baseline, original build, AMD only, 262144 context: **read 65.5, write 14.1**.
+
+Fixed build (`llama.cpp-vkfix`), Vulkan on AMD + CUDA on NVIDIA:
+
+| Layers on NVIDIA | Read | Write | Largest context that fits (estimate from measured memory) |
+|---|---|---|---|
+| 6 | 534 | 42.4 | ~196K (262K only with `-ub 128`: read 364) |
+| 4 | 597 | 46.7 | ~131K |
+| 2 | 685 | 48.7 | ~65K |
+| 1 | 722 | 49.3 | ~48K |
+| 0 (AMD alone) | 798 | 50.0 | ~24K |
+
+- Fewer layers on the slower NVIDIA card is faster but leaves less room for context. Context size itself does not
+  change speed; **filled** context does: with a 103K-token prompt (6 layers on NVIDIA) read 297, write 29.4.
+- Memory growth with context at `-ub 512`: ~17.5 MiB per 1K tokens on the AMD card, ~8.9 on the NVIDIA card.
+- The text written was identical to the original build's at the 6-layer split. Other splits can word the answer
+  slightly differently (different hardware does part of the maths); still correct.
+
+ROCm instead of Vulkan on the AMD card (dynamic build, `--device CUDA0,ROCm0`):
+
+| Layers on NVIDIA | Vulkan: read / write | ROCm: read / write |
+|---|---|---|
+| 6 | 534 / 42.4 | 631 / 40.8 |
+| 4 | 597 / 46.7 | 727 / 41.4 |
+| 2 | 685 / 48.7 | 864 / 42.5 |
+| 0 (AMD alone, 8K) | 798 / 50.0 | 1071 / 43.6 |
+
+ROCm reads 18–34% faster, Vulkan writes up to 15% faster, ROCm needs 0.4–0.8 GB more AMD memory. The upstream ROCm
+crash with Inkling (issue #32732, reported on Windows) does not happen with Fedora's ROCm packages.
+
+Fusion build (`llama.cpp-fusion`), Vulkan:
+
+| Setup | Before: read / write | With fusion: read / write |
+|---|---|---|
+| AMD alone, 8K | 813 / 50.2 | 925 / 56.0 |
+| 2 layers on NVIDIA, 32K | 685 / 48.7 | 769 / 54.3 |
+| 4 layers on NVIDIA, 131K | 598 / 47.2 | 662 / 50.4 |
+| 6 layers on NVIDIA, 196K | 530 / 41.3 | 581 / 42.7 |
+
+Output identical before and after fusion (AMD alone).
+
+Fusion build **plus our short-conv patch** (the best build so far):
+
+| Setup | No fusion: read / write | PR #33116 fusion | + our patch |
+|---|---|---|---|
+| AMD alone, 8K | 813 / 50.2 | 925 / 56.0 | **943 / 62.1** |
+| 2 layers on NVIDIA, 32K | 685 / 48.7 | 769 / 54.3 | **766 / 59.8** |
+| 4 layers on NVIDIA, 131K | 598 / 47.2 | 662 / 50.4 | **659 / 57.0** |
+| 6 layers on NVIDIA, 196K | 530 / 41.3 | 581 / 42.7 | **578 / 45.9** |
+
+What the patch does: upstream #30139 (2026-11-27) reads the model's recurrent state in place, so the short convolution
+reads its past values from the same memory it stores the new state to. The fusion from PR #33116 refused any overlap,
+so the SHORT_CONV fusion never switched on in the real model (and its tests never covered that case). The shader reads
+a channel's past values before storing them, so the patch allows the exact-overlap case for batches up to 64 tokens,
+keeps the unfused path for larger batches, and adds 51 test cases for it (SHORT_CONV self-check: 121/121).
+
+Output check for the patch (256 tokens, temperature 0, comparing per-token probabilities with `bench/probe_tokens.py`
+and `bench/compare_probes.py`): the patched build writes the same first 92 tokens as the unfused build, then differs
+at a near-tie (" best" 36.9% vs " m" 36.2%). Vulkan-unfused vs ROCm differ at exactly the same token by the same
+amount, and the patched build matches ROCm for all 256 tokens. So it is correct within the normal numerical variation
+between backends, but not character-identical to the unfused Vulkan build.
+
+### 6.6 Draft model (speculative decoding)
+
+- File: `/ai/models/dspark-Inkling-2-Mini-Q8_0.gguf` (0.5 GB, from `unsloth/Inkling-2-Mini-GGUF`, folder
+  `Mainline_Support/`; checksum verified). The other Unsloth draft files do not load on mainline llama.cpp.
+- Flags: `-md /ai/models/dspark-Inkling-2-Mini-Q8_0.gguf --spec-type draft-dspark -ngld 99 -ctkd q8_0 -ctvd q8_0 --spec-draft-n-ubatch 64 --spec-draft-n-max 3`.
+  Without the last three memory-saving flags it needs ~2 GB of card memory and can overflow the AMD card (read
+  collapsed to 103); with them ~0.9 GB.
+- Realistic chat test (6 layers on NVIDIA, 131K), write speed:
+
+| Randomness (temperature) | No draft | Draft, 3 ahead |
+|---|---|---|
+| 1.0 (publisher default): overall | 37.1 | 33.8 (slower) |
+| 0.2: rewriting code | 38.2 | 50.1 |
+| 0.2: new code | 36.5 | 39.7 |
+| 0.2: explanations | 36.6 | 31.1 |
+
+- Conclusion: useful only as a switchable preset for edit-heavy coding at low temperature. `--spec-draft-sampling probabilistic`
+  was slower here. Do not pin the draft to one device.
+
+### 6.7 Where the time goes (AMD card, Vulkan, `GGML_VK_PERF_LOGGER=1`)
+
+- Each token is one uninterrupted piece of work on the card (2 graph splits: a tiny CPU embedding lookup, then
+  everything on `Vulkan1`).
+- While writing, the card is at full clock (2685 of 2720 MHz), 90–99% busy, ~225 W. Power-profile tweaks are not a lever.
+- **Writing, before fusion:** ~21 ms per token; big matmuls 41% (they already run at 64–81% of the card's 576 GB/s
+  memory bandwidth); **~5,000 small operations at ~2 µs each take 59%**.
+- **Writing, after fusion:** ~18 ms per token, ~3,600 launches; small operations still 52%. The DEPTH_MIX, LOOP_CTRL,
+  L2_CLIP and SITU fusions fire; **SHORT_CONV does not** (192 plain `SSM_CONV` launches per token remain).
+- **Writing, after our short-conv patch:** ~15.8 ms per token, ~2,600 launches; small operations 45%. All five
+  fusions fire. Largest remaining groups per token: fused DEPTH_MIX 1.65 ms (120 launches at ~14 µs, the slowest
+  fused kernel), fused LOOP_CTRL 0.70 ms, RMS_NORM_MUL 0.69 ms (152 launches), fused SHORT_CONV 0.43 ms, CONT 0.40 ms
+  (200 launches), then SCALE, SIGMOID, SET_ROWS, MUL at ~100 launches each.
+- **Reading a 508-token batch:** NVFP4 expert matmuls 40%, attention 12%, other big matmuls ~15%, small operations ~32%.
+  llama.cpp's Vulkan backend has no integer-dot shader for NVFP4 (it converts to 16-bit floats first).
+
+### 6.8 Research conclusions (from web research; items marked * are not verified here)
+
+- Ceiling for this card on Inkling: ~160 write in theory, ~90–115 realistic; read ~1,800–2,200 realistic.*
+- The GTX 1660 SUPER cannot add speed (transfers cancel the gain; every split measured slower). It only adds memory
+  for context. The CPU cannot help with writing either.
+- A ROCm-only fork for newer AMD cards (`Makdok/llama.cpp-inkling2-amd`) reports 42 → 92 write by fusing nearly
+  everything.* Its write-path fusions do not need the matrix hardware this card lacks; useful as a blueprint.
+- Other engines: Strata (ROCm/CUDA only, no Vulkan, RX 6000 build "not tested on a real card", cannot mix vendors),
+  RustingStrata (Rust, Vulkan, supports Inkling's loop and NVFP4, untested on this card generation), colibri
+  (C + Vulkan, claims both our models), RedStrata (ROCm, RX 6800: 1467 read / 66.8 write with a Q4_0 file).* None is a
+  drop-in for an AMD + NVIDIA pair.
+- tandem.cpp (ROCm/CUDA only, one large patch on an October llama.cpp): relevant for Qwen3.8-Flash-Next, not for Inkling.
+- Driver side: no newer Mesa feature helps compute on this card; a software stand-in for cooperative matrix would be
+  far slower; AMDVLK is discontinued.
+- Other models at or above the Inkling coding baseline that fit here: only Qwen3.8-27B (already on disk, equal on
+  published scores).* Qwen3.6-35B-A3B and Ornith 1.5 score below the baseline.*
+- Quality of the current Inkling file: mostly native precision; Unsloth reports divergence ~0.011 against their 8-bit
+  version.* A 17.6 GB ggml-org file keeps all experts native with everything else 8-bit.*
+
+### 6.9 Known behaviours and pitfalls found today
+
+- The AMD card runtime-suspends 5 s after last use (`power/control = auto`). Its VRAM contents are then moved into
+  system RAM and moved back on the next request: slow first response after a pause. `mem_info_vram_used` shows ~16 MiB
+  while suspended. Fix when wanted: `amdgpu.runpm=0` or a udev rule setting `power/control=on` (higher idle power).
+- `RADV_PERFTEST=nogttspill` makes an over-full preset fail instead of silently overflowing into system RAM.
+- This build has no `--mlock`; use `--load-mode mlock`.
+- Never run `pkill -f <script name>` over SSH: it also kills the shell running it. Use `pkill -x curl` or similar.
+- The internet line tops out at ~12 MB/s; parallel connections do not help.
+- `ccache` is active in all builds. Separate test folders miss the cache on their first build; set `CCACHE_BASEDIR=/ai` and `CCACHE_NOHASHDIR=true` for full builds so worktrees share results.
+- A passing `test-backend-ops` run does not prove a fusion is used in the real model: confirm with `GGML_VK_PERF_LOGGER=1` that the fused name (for example `INKLING2_SHORT_CONV`) appears.
+
+### 6.10 Next steps
+
+1. ~~Make the SHORT_CONV fusion fire in `llama.cpp-fusion`~~ **Done 2026-11-28:** 56.0 → 62.1 write on the AMD card (§6.5).
+2. Write further fused steps for Vulkan (post-projection chain, grouped attention matmuls, router, residual adds),
+   each with a `test-backend-ops` case and an identical-output check (target 70–100 write).
+3. Write an integer-dot NVFP4 shader for prompt reading (target up to ~2x read).
+4. Test Qwen3.8-Flash-Next when the download completes (stock llama.cpp first; expected 15–25 write).
+5. Decide whether to test an existing ROCm engine on the AMD card as a rival to beat.
+6. When the owner decides to make it permanent: add switchable presets (context size, draft on/off, Vulkan or ROCm)
+   and a `run-server` mode for the new build; stop the AMD card sleeping.

@@ -1,0 +1,153 @@
+# Speed test results
+
+All runs use `bench/bench.py`: the same fixed prompt, 256 tokens written, temperature 0.
+"Read" is how fast the model takes in the prompt, "write" is how fast it produces text. Both in tokens per second.
+Model file in every run: `Inkling-2-Mini-UD-Q4_K_M.gguf`. KV cache `q8_0`, 6 threads.
+
+## 2026-11-28
+
+| Setup | Context | Prompt chunk (`-ub`) | Prompt size | Read | Write | NVIDIA used (of 5758 MiB) | AMD used (of 16368 MiB) |
+|---|---|---|---|---|---|---|---|
+| **Baseline**: normal build, AMD card only (experts on the processor) | 262144 | 512 | 2,330 | 65.5 | 14.1 | 0 | about 10,200 |
+| Fixed build, both cards | 32768 | 512 | 2,330 | 534 | 42.4 | 4,017 | 12,861 |
+| Fixed build, both cards | 131072 | 512 | 2,330 | 534 | 41.2 | 4,893 | 14,578 |
+| Fixed build, both cards | 196608 | 512 | 2,330 | 530 | 41.3 | 5,479 | 15,722 |
+| Fixed build, both cards | 196608 | 256 | 2,330 | 424 | 41.0 | 5,139 | 15,311 |
+| Fixed build, both cards | 262144 | 512 | – | does not start (NVIDIA card out of memory) | | | |
+| Fixed build, both cards | 262144 | 256 | 2,330 | 407 | 40.4 | 5,627 | 16,349 (full) |
+| Fixed build, both cards | 262144 | 128 | 2,330 | 364 | 41.1 | 5,415 | 16,121 |
+| Fixed build, both cards, **long prompt** | 196608 | 512 | 103,065 | 297 | 29.4 | 5,479 | 15,712 |
+
+Notes:
+
+- "Fixed build" = llama.cpp `8e23278c7` + pull request 29791 (Vulkan scaled matmul), in `/ai/llama.cpp-vkfix` on the server.
+- "Both cards" = `--device CUDA0,Vulkan1 -ts 6,43`: the NVIDIA card holds layers 0–5, the AMD card holds the rest.
+- The written text was identical (same checksum `d0670fbcb6`) in every run, including the baseline.
+- Self-check `test-backend-ops test -b Vulkan1 -o MUL_MAT_ID`: 1292 OK, 0 failed, 8 not supported.
+- Memory grows with context by about 17.5 MiB per 1,000 tokens on the AMD card and about 8.9 MiB per 1,000 tokens on the NVIDIA card at `-ub 512`.
+
+## 2026-11-28, how many layers the NVIDIA card holds (fixed build, short prompt)
+
+Fewer layers on the slower NVIDIA card is faster, but leaves less room on the AMD card for context.
+
+| Layers on NVIDIA (`-ts`) | Context tested | Read | Write | NVIDIA used | AMD used |
+|---|---|---|---|---|---|
+| 6 (`6,43`) | 32768 | 534 | 42.4 | 4,017 | 12,861 |
+| 4 (`4,45`) | 32768 | 597 | 46.7 | 2,563 | 14,013 |
+| 4 (`4,45`) | 131072 | 598 | 47.2 | 2,575 | 16,009 |
+| 2 (`2,47`) | 32768 | 685 | 48.7 | 1,407 | 15,171 |
+| 1 (`1,48`) | 32768 | 722 | 49.3 | 823 | 15,749 |
+| 0 (AMD alone, Vulkan) | 8192 | 798 | 50.0 | 62 | 15,850 |
+| 0 (AMD alone, **ROCm** build `build-hip`) | 8192 | 1071 | 43.6 | 55 | 16,230 |
+
+Note: with a different split the written text can differ slightly from the 6-layer runs (different hardware does part of the maths), while still being correct code.
+
+## 2026-11-28, draft model (`dspark-Inkling-2-Mini-Q8_0.gguf`), 6 layers on NVIDIA, 131072 context
+
+Draft flags: `-md /ai/models/dspark-Inkling-2-Mini-Q8_0.gguf --spec-type draft-dspark -ngld 99 -ctkd q8_0 -ctvd q8_0 --spec-draft-n-ubatch 64`.
+Without the last three flags the draft model needs about 2 GB of card memory and can overflow the AMD card; with them about 0.9 GB.
+
+Repetitive code prompt, fully predictable sampling (`bench.py`), no draft = read 534 / write 41.2:
+
+| Look-ahead (`--spec-draft-n-max`) | Read | Write |
+|---|---|---|
+| 2 | 481 | 49.3 |
+| 3 | 481 | 57.9 |
+| 5 | 482 | 61.7 |
+| 7 | 483 | 70.7 |
+
+Realistic chat requests (`bench_chat.py`), writing speed per kind of task:
+
+| Randomness (temperature) | Setup | New code | Rewrite code | Explanation | Overall |
+|---|---|---|---|---|---|
+| 1.0 | no draft | 37.0 | 36.8 | 37.4 | 37.1 |
+| 1.0 | draft, 3 ahead | 32.1 | 41.8 | 29.6 | 33.8 |
+| 1.0 | draft, 5 ahead | 37.0 | 39.5 | 24.9 | 32.5 |
+| 1.0 | draft, 7 ahead | 32.1 | 39.4 | 23.5 | 30.3 |
+| 1.0 | draft, 5 ahead, sampled guesses | 26.6 | 33.3 | 21.9 | 26.5 |
+| 1.0 | draft, 7 ahead, sampled guesses | 24.8 | 33.4 | 19.9 | 24.9 |
+| 0.2 | no draft | 36.5 | 38.2 | 36.6 | 37.1 |
+| 0.2 | draft, 2 ahead | 38.1 | 44.9 | 32.2 | 37.7 |
+| 0.2 | draft, 3 ahead | 39.7 | 50.1 | 31.1 | 38.8 |
+| 0.2 | draft, 5 ahead | 40.2 | 43.8 | 26.2 | 34.9 |
+
+## 2026-11-28, ROCm and NVIDIA together (dynamic-backend build `/ai/llama.cpp-vkfix/build-dl`)
+
+Built with `-DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON` plus CUDA, HIP and Vulkan.
+One program sees `CUDA0`, `ROCm0`, `Vulkan0`, `Vulkan1`. Short prompt, 32768 context unless noted.
+
+| Devices | Layers on NVIDIA | Read | Write | NVIDIA used | AMD used |
+|---|---|---|---|---|---|
+| `CUDA0,Vulkan1` (reference, same build) | 6 | 533 | 40.9 | 4,017 | 12,862 |
+| `CUDA0,ROCm0` | 6 | 631 | 40.8 | 4,013 | 13,289 |
+| `CUDA0,ROCm0` | 4 | 727 | 41.4 | 2,571 | 14,496 |
+| `CUDA0,ROCm0` | 2 | 864 | 42.5 | 1,415 | 15,652 |
+| `CUDA0,ROCm0`, 131072 context | 6 | 628 | 40.7 | 4,889 | 15,389 |
+
+ROCm reads 18–26% faster than Vulkan on the AMD card; Vulkan writes up to 15% faster; ROCm needs 0.4–0.8 GB more AMD memory.
+
+## 2026-11-28, where the time goes (AMD card alone, Vulkan, `GGML_VK_PERF_LOGGER=1`)
+
+Each token is one graph split on `Vulkan1` (plus a tiny CPU split for the embedding lookup); no CPU fallbacks.
+
+**Writing one token (21.2 ms with the logger on, 100-token window):**
+
+| Group | ms per token | Share |
+|---|---|---|
+| Expert matmuls, NVFP4 (`MUL_MAT_ID_VEC`, 88 launches) | 3.77 | 17.8% |
+| Expert matmuls, Q8_0 / Q5_K layers 20–23 | 0.43 | 2.0% |
+| Attention weight matmuls, Q8_0 (q, k, v, out, gate, rel) | 3.07 | 14.5% |
+| Output head, Q8_0 201024x2304 | 0.87 | 4.1% |
+| Flash attention (short context) | 0.58 | 2.7% |
+| **All small ops** (SCALE 626x, MUL 556x, ADD 456x, CONCAT 413x, CONT 384x, TANH 289x, norms, tiny f32 matmuls, conv, …; roughly 5,000 launches at ~2 µs each) | **12.5** | **59%** |
+
+**Reading a 508-token batch (606 ms):** NVFP4 expert matmuls 40.4%, flash attention 12.4%, Q8_0 attention matmuls 10.5%, Q5_K/Q8_0 experts 3.7%, small ops about 32%.
+
+Reading of this: decode is dominated by per-launch overhead of tiny ops (fusion target); prompt reading is dominated by the NVFP4 expert matmul (kernel target: no integer-dot NVFP4 shader exists on Vulkan).
+
+## 2026-11-28, Vulkan fusion patch (test copy `/ai/llama.cpp-fusion`)
+
+Tree: `8e23278c7` + PR 29791 + upstream #33186 (tau expand) + commits `935b36b99` and `750346131` from closed draft PR 33116 (two conflicts resolved by hand: keep the new push-constant structs; keep the existing test tolerance).
+Self-check on `Vulkan1`: DEPTH_MIX 22/22, LOOP_CTRL 4/4, SHORT_CONV 70/70, L2_CLIP 16/16, SITU 4/4, MUL_MAT_ID 1290 OK (8 not supported), 0 failures.
+
+| Setup | Before: read / write | With fusion: read / write |
+|---|---|---|
+| AMD alone, 8192 | 813 / 50.2 | 925 / 56.0 |
+| 2 layers on NVIDIA, 32768 | 685 / 48.7 | 769 / 54.3 |
+| 4 layers on NVIDIA, 131072 | 598 / 47.2 | 662 / 50.4 |
+| 6 layers on NVIDIA, 196608 | 530 / 41.3 | 581 / 42.7 |
+
+Written text identical before and after (checksum `d0670fbcb6`, AMD alone).
+
+Profile after fusion (AMD alone, writing): 18.0 ms per token with the logger on, about 3,600 launches per token; big matmuls 8.7 ms (48%), everything else 9.3 ms (52%).
+Fusions seen firing: DEPTH_MIX, LOOP_CTRL, L2_CLIP, SITU. **Not firing: SHORT_CONV** (192 plain `SSM_CONV` launches per token remain).
+Largest remaining small-step groups per token: fused DEPTH_MIX 1.35 ms (91 launches at ~15 µs), ADD 360x, fused LOOP_CTRL 0.70 ms, RMS_NORM_MUL 152x, SCALE 293x, CONT 264x, CONCAT 197x, SSM_CONV 192x, CPY 193x, MUL 170x.
+
+## 2026-11-28, our first own patch: short-conv fusion with the state read in place
+
+Patch file: `patches/0001-vulkan-fuse-short-conv-with-in-place-state.patch` (applies on top of `/ai/llama.cpp-fusion`; uncommitted there).
+
+Why: upstream #30139 (2026-11-27) reads the recurrent state in place, so the conv's `past` input and the state cell it stores to are the same memory. The fusion from PR 33116 refuses any overlap, so SHORT_CONV never fused in the real model, and its tests never covered that case. The shader reads a channel's past values before storing them, so it is safe when one invocation covers a whole sequence. The patch allows the exact-alias case for Ts <= 64 (forces `run = Ts`), keeps the unfused path for larger batches, and adds 51 in-place test cases.
+
+Self-check on `Vulkan1`: SHORT_CONV 121/121 (51 new in-place cases), DEPTH_MIX 22/22, LOOP_CTRL 4/4, L2_CLIP 16/16, SITU 4/4.
+
+| Setup | No fusion: read / write | PR 33116 fusion | + our patch |
+|---|---|---|---|
+| AMD alone, 8192 | 813 / 50.2 | 925 / 56.0 | 943 / 62.1 |
+| 2 layers on NVIDIA, 32768 | 685 / 48.7 | 769 / 54.3 | 766 / 59.8 |
+| 4 layers on NVIDIA, 131072 | 598 / 47.2 | 662 / 50.4 | 659 / 57.0 |
+| 6 layers on NVIDIA, 196608 | 530 / 41.3 | 581 / 42.7 | 578 / 45.9 |
+
+Profile after the patch (AMD alone, writing): 15.8 ms per token with the logger on, about 2,600 launches; big matmuls 8.7 ms (55%), everything else 7.1 ms (45%). All five fusions fire (SHORT_CONV 192 launches per token).
+Largest remaining small-step groups per token: fused DEPTH_MIX 1.65 ms (120 launches), fused LOOP_CTRL 0.70 ms, RMS_NORM_MUL 0.69 ms (152x), fused SHORT_CONV 0.43 ms, CONT 0.40 ms (200x), SCALE 101x, SIGMOID 96x, SET_ROWS 96x, MUL 106x.
+
+Output check (`bench/probe_tokens.py` + `bench/compare_probes.py`, 256 tokens, temperature 0, top-candidate probabilities):
+
+| Comparison | Identical tokens | Median shift | 95th percentile | Max |
+|---|---|---|---|---|
+| Vulkan no fusion vs ROCm (two accepted paths) | 92, then ' best' 0.369 vs ' m' 0.362 flips | 0.00021 | 0.032 | 0.093 |
+| Vulkan no fusion vs our patch | 92, same flip | 0.00044 | 0.035 | 0.078 |
+| Our patch vs ROCm | all 256 | 0.00006 | 0.021 | 0.114 |
+| Same build twice (static vs dynamic) | all 256 | 0 | 0 | 0 |
+
+So the patched build is not character-identical to the unfused Vulkan build, but it differs by no more than two accepted backends differ from each other.

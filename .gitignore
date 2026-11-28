@@ -1,0 +1,15 @@
+# macOS
+.DS_Store
+
+# never commit keys or model files
+api-keys*
+*.key
+*.pem
+.env
+*.gguf
+*.safetensors
+
+# scratch and logs
+*.log
+*.tmp
+__pycache__/

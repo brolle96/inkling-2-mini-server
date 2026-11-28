@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Start the llama.cpp model-router server (port 9931).
+#
+# USAGE:
+#   ./run-server            # default: BOTH GPUs — NVIDIA via CUDA + AMD via Vulkan
+#   ./run-server cuda       # NVIDIA GTX 1660 SUPER only (CUDA backend)
+#   ./run-server vulkan     # AMD RX 6950 XT only (Vulkan/RADV backend)
+#   ./run-server hip        # AMD RX 6950 XT only (ROCm/HIP backend)
+#
+# Each mode uses its own prebuilt static binary under /ai/llama.cpp/build-*.
+# See /ai/GUIDE.md for the build details and the reasoning behind the
+# CUDA+Vulkan combination.
+#
+# AUTH: /ai/models/api-keys.txt is the single source of truth.
+# The key is exported into LLAMA_API_KEY rather than passed with
+# --api-key-file, because the router does NOT forward --api-key-file to the
+# per-model child servers it spawns (see tools/server/server-models.cpp).
+# The children do inherit the environment, so exporting is the only way the
+# children end up enforcing auth at all. Without it the children start with
+# an empty key list and accept every request unauthenticated
+# (tools/server/server-http.cpp: `if (api_keys.empty()) return true;`).
+#
+# Do NOT also pass --api-key-file: common/arg.cpp applies env vars first and
+# CLI args second, and both handlers push_back into params.api_keys, so the two
+# sources append instead of overriding. You would silently end up with every
+# stale key still valid after a rotation.
+
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LLAMA_DIR=/ai/llama.cpp
+KEY_FILE="$HERE/api-keys.txt"
+PRESET="$HERE/models.ini"
+HOST=0.0.0.0          # listens on all IPv4 interfaces
+PORT=9931
+
+# --- mode selection -----------------------------------------------------------
+# Each mode: build dir suffix -> device list passed to --device
+#   default : build-cuda-vulkan, NVIDIA via CUDA + AMD via Vulkan.
+#             DEVICES is intentionally EMPTY here. arg.cpp applies CLI args
+#             AFTER preset values, so passing --device on the command line
+#             would override the per-section `device` keys in models.ini and
+#             break models that must be pinned to one card (e.g. Inkling-2-Mini
+#             cannot allocate its ~6.6 GiB CUDA0 pp compute buffer and has to
+#             run on Vulkan1 alone). The [*] section of models.ini supplies the
+#             default Vulkan1,CUDA0 list instead.
+#   cuda    : NVIDIA only
+#   vulkan  : AMD only, via Vulkan (RADV)
+#   hip     : AMD only, via ROCm/HIP (shows up as ROCm0)
+# The single-backend modes DO pass --device, because those builds do not expose
+# the device names used in models.ini (build-hip only has ROCm0, etc.).
+MODE="${1:-default}"
+
+case "$MODE" in
+    default)      BUILD=build-cuda-vulkan; DEVICES=""               ;;
+    cuda)         BUILD=build-cuda;        DEVICES="CUDA0"         ;;
+    vulkan)       BUILD=build-vulkan;      DEVICES="Vulkan1"       ;;
+    hip)          BUILD=build-hip;         DEVICES="ROCm0"         ;;
+    *)
+        echo "ERROR: unknown mode '$MODE' (use: cuda | vulkan | hip, or none for both GPUs)" >&2
+        exit 1
+        ;;
+esac
+
+BIN="$LLAMA_DIR/$BUILD/bin/llama-server"
+
+# Build the --device argument only when the mode pins a device.
+DEVICE_ARGS=()
+if [ -n "$DEVICES" ]; then
+    DEVICE_ARGS=(--device "$DEVICES")
+fi
+
+for f in "$KEY_FILE" "$PRESET"; do
+    [ -r "$f" ] || { echo "ERROR: cannot read $f" >&2; exit 1; }
+done
+[ -x "$BIN" ] || { echo "ERROR: $BIN not found (run /ai/build-all.sh)" >&2; exit 1; }
+
+# First non-empty, non-comment line is the key.
+LLAMA_API_KEY="$(sed -e 's/[[:space:]]*$//' -e '/^#/d' -e '/^$/d' "$KEY_FILE" | head -n1)"
+if [ -z "${LLAMA_API_KEY:-}" ]; then
+    echo "ERROR: no API key found in $KEY_FILE" >&2
+    exit 1
+fi
+export LLAMA_API_KEY
+
+echo "mode:   $MODE"
+echo "binary: $BIN"
+echo "device: ${DEVICES:-<from models.ini preset>}"
+
+# Run from the preset directory so relative paths in the preset resolve.
+cd "$HERE"
+
+exec "$BIN" \
+--models-preset "$PRESET" \
+${DEVICE_ARGS[@]+"${DEVICE_ARGS[@]}"} \
+--split-mode layer \
+--host "$HOST" \
+--port "$PORT" \
+--models-max 1 \
+--flash-attn on \
+--parallel 1
