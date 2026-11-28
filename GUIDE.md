@@ -325,7 +325,7 @@ instead of uploading them (faster when host RAM reads beat PCIe uploads).
 | Inkling 2 Mini on a test build, both cards | **Works.** Read 576–920, write 48–68 depending on layout (was 65 / 14). Best so far: `llama.cpp-fusion` (four upstream pieces + our two patches). |
 | Goal | Custom software for this machine for maximum speed. Realistic target on the RX 6950 XT: ~90–115 write, ~1,800–2,200 read (analysis, not yet reached). |
 | Baseline rule | Inkling 2 Mini is the minimum coding quality. Weaker models and 3-bit Inkling files are out. |
-| Qwen3.8-Flash-Next | Download in progress to `/ai/models/Qwen3.8-Flash-Next-UD-IQ3_XXS/` (83.6 GB, line speed 12 MB/s). Not tested yet. |
+| Qwen3.8-Flash-Next | Downloaded to `/ai/models/Qwen3.8-Flash-Next-UD-IQ3_XXS/` (83.6 GB, 4 parts, all SHA-256 checksums verified 2026-11-28). Not tested yet. |
 | DeepSeek V4.1 Flash 1017 | Skipped: smallest file is 233 GB, expected 2–4 tok/s here. |
 
 ### 6.2 Why Inkling 2 Mini was slow
@@ -545,6 +545,11 @@ way).
     its one full-attention layer (layer 5) adds ~5–6 ms per token at 103K.
   - Reading a long prompt is 71% attention late in the prompt, so it is bound by memory speed; the practical lever
     is not re-reading (prompt cache settings), not a faster kernel.
+- **NVIDIA card, first checks (6 layers on it, short context):** while writing, the GTX 1660 SUPER is busy only
+  18–19% of the time, at 1530 of 2100 MHz, ~42 W of 125 W, state P2, PCIe gen 3 x4. Turning CUDA graphs off
+  (`GGML_CUDA_DISABLE_GRAPHS=1`) changes nothing (47.5 vs 47.6 write); turning the CUDA fusions off
+  (`GGML_CUDA_DISABLE_FUSION=1`) costs about 3% (46.1). So the card's share of the token time is mostly not
+  arithmetic: it is launch overhead, the hand-over between the two cards, and a card that never reaches full clock.
 - Lesson: a kernel that does a reduction inside one work group is bound by memory round trips per worker, not by
   arithmetic. Fewer sequential steps per worker (wider groups, or loads issued together) is what speeds it up.
 - **Reading a 508-token batch:** NVFP4 expert matmuls 40%, attention 12%, other big matmuls ~15%, small operations ~32%.
@@ -576,7 +581,11 @@ way).
   while suspended. Fix when wanted: `amdgpu.runpm=0` or a udev rule setting `power/control=on` (higher idle power).
 - `RADV_PERFTEST=nogttspill` makes an over-full preset fail instead of silently overflowing into system RAM.
 - This build has no `--mlock`; use `--load-mode mlock`.
-- Never run `pkill -f <script name>` over SSH: it also kills the shell running it. Use `pkill -x curl` or similar.
+- Never run `pkill -f <script name>` over SSH: it also kills the shell running it. Use `pkill -x curl` or a
+  bracket pattern such as `pkill -f "[l]lama-server --port 9941"`.
+- Do not start a new test while an earlier one still has requests running: a leftover test server keeps the
+  NVIDIA card's memory and the next start fails with a CUDA out-of-memory error. `bench/start-test.sh` now stops
+  any leftover on the test port first.
 - The internet line tops out at ~12 MB/s; parallel connections do not help.
 - `ccache` is active in all builds. Separate test folders miss the cache on their first build; set `CCACHE_BASEDIR=/ai` and `CCACHE_NOHASHDIR=true` for full builds so worktrees share results.
 - A passing `test-backend-ops` run does not prove a fusion is used in the real model: confirm with `GGML_VK_PERF_LOGGER=1` that the fused name (for example `INKLING2_SHORT_CONV`) appears.
