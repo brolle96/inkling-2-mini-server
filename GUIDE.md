@@ -460,6 +460,7 @@ card (60.4); layers 18–21 only on the NVIDIA card (AMD card overflows); `power
 | Baseline rule | Inkling 2 Mini is the minimum coding quality. Weaker models and 3-bit Inkling files are out. |
 | Qwen3.8-Flash-Next | Downloaded to `/ai/models/Qwen3.8-Flash-Next-UD-IQ3_XXS/` (83.6 GB, 4 parts, all SHA-256 checksums verified 2026-11-28). Not loaded yet. Research done 2026-11-28, see `docs/qwen3.8-flash-next-research.md`: coding quality of the 3-bit file is uncertain, expect 12–24 tok/s writing with stock llama.cpp, always start it with `--load-mode mmap -lzm on`. |
 | DeepSeek V4.1 Flash 1017 | Skipped: smallest file is 233 GB, expected 2–4 tok/s here. |
+| Uncensored versions | Researched 2026-11-28, nothing downloaded: `docs/uncensored-models.md` in the project. Best fits: Inkling `JoaoZaokk/Inkling-2-Mini-Heretic-GGUF` UD-Q4_K_M (16.6 GB), Qwen3.8-Flash-Next `AtomicChat/Qwen3.8-Flash-Next-Uncensored-GGUF` IQ4_XS (85.3 GB), Qwen3.8-27B `0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF` Q4_K_M (16.5 GB). DeepSeek uncensored: 233 GB and up, skipped. |
 
 ### 6.2 Why Inkling 2 Mini was slow
 
