@@ -961,3 +961,34 @@ do not (43.8 + 33.8 is less than the 85.7 total): TokenWing runs a call of sever
 where they take turns. The card's own time grows by only 5 ms for the second token, so a multi-token call could
 cost about 24 + 13 ms per token if it used the overlap of the one-token path. That is the change that would make a
 draft head pay; it is deep work in the engine.
+
+## 2026-11-29 00:00 to 00:25, 4-bit Qwen3.8-Flash-Next: the processor's expert step waits for system memory
+
+Setup as the best run before (8K, both cards, the 1660 holds the experts of layers 5, 6, 7, short repeated prompt;
+24.4 to 24.7 tok/s today). A test switch in the processor code (`MOE_STREAM_TEST_TOUCH`, in `ggml-cpu.c`) times the
+two expert steps of every layer between barriers; with value 1 every thread first reads the bytes of its share of the
+chosen experts (one word per cache line) and computes after that.
+
+| Per layer, mean of 33,600 layers | Gate + up step | Down step | Both |
+|---|---|---|---|
+| As it is (the step reads the weights from system memory while it computes) | 225.5 µs | 139.8 µs | 365 µs |
+| Read first: time of the read | 170.2 µs (7.32 MB, 43.0 GB/s) | 120.5 µs (5.08 MB, 42.2 GB/s) | 291 µs |
+| Read first: time of the compute that follows (weights now in the processor's cache) | 100.2 µs | 59.4 µs | 159 µs |
+
+- The processor computes about 4 experts per layer here, 12.4 MB of 4-bit weights. System memory delivers 43 GB/s
+  with 12 threads; the step as it is runs at 34 GB/s. With the weights already in the cache the same step runs at
+  78 GB/s: 2.3 times faster.
+- So the processor's expert work is not slow because of its arithmetic. It waits for system memory. If the weights
+  are read into the cache before the step starts, a layer saves up to 206 µs: up to 9.9 ms of the 38 ms per token.
+- The card works about 0.4 ms per layer before the step can start, and the processor's threads are idle in that
+  time. TokenWing already predicts the next layer's experts on the card and hands the list to a helper thread.
+
+Our patch 4 (written, built, not measured yet): the helper posts the memory of the predicted experts that the
+processor will compute (in the memory pool, not on a card), gate and up first, then down. `MOE_STREAM_WARM=1`
+switches it on. Two forms of reader: the idle worker threads of the processor backend (needs a build without OpenMP,
+`/ai/tokenwing/build-dl-noomp`), or dedicated reader threads (`MOE_STREAM_WARM_THREADS=N`, any build). First run
+in the OpenMP build: the helper posts 4.19 experts per layer (of the 10 predicted, 5.69 are on a card and 0.12 not
+in memory), but nothing read them, because OpenMP owns the worker threads there. That is what the second form and
+the second build are for. The measurement had to stop here: the daily server was started on both cards.
+
+The server's stop at 23:30 on 2026-11-28 was a `shutdown now` typed in a terminal (system log), not a memory problem.
