@@ -102,6 +102,11 @@ weight before quantizing; same tensor types and importance matrix as Unsloth's U
 lookup table. Checked by AtomicChat on mainline master: loads unchanged, same predictions. Run: `--jinja -c 32768`,
 keep memory mapping on; thinking on by default.
 
+**AtomicChat Q2_K queued 2026-11-28 21:53** (the user's choice): `/ai/models/queue-deepseek-q2k.sh` (copy in
+`server/queue-deepseek-q2k.sh`, log `queue-deepseek-q2k.log`) waits for the three other download scripts, then fetches
+the 8 parts into `/ai/models/DeepSeek-V4.1-Flash-1017-Uncensored-Q2_K/`, pinned to repo version `f64db73` and checked
+by SHA-256. Expected done around midday 2026-11-29. Free disk afterwards about 565 GB.
+
 | Option | Size | Engine | Notes |
 |---|---|---|---|
 | `unsloth/DeepSeek-V4.1-Flash-1017-GGUF` UD-Q4_K_XL + `AtomicChat` LoRA (`lora/DeepSeek-V4.1-Flash-1017-Uncensored-LoRA.gguf`, 0.5 GB) | 501 GB | Mainline (Unsloth's files, AtomicChat tested on master) | Run with `--lora-scaled <file> 2.0`. LoRA measured only on UD-Q2_K_XL (refusals 0%, MMLU +0.55, 20/20 tool calls); card says it works on any file of about 2 bits or more. Keeps a clean base model too. |
