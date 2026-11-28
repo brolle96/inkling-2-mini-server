@@ -8,7 +8,8 @@
 #   ssh root@SERVER 'bash -s -- mem'  < bench/start-tokenwing.sh
 #
 # Environment overrides:
-#   BIN      server binary (default /ai/tokenwing/build-hip/bin/llama-server)
+#   BIN      server binary (default /ai/tokenwing/build-hip/bin/llama-server, ROCm only;
+#            /ai/tokenwing/build-dl/bin/llama-server has ROCm and CUDA together: devices ROCm0 and CUDA0)
 #   MODEL    a TokenWing model file (default: the repacked 3-bit file)
 #   PROFILE  basic = only what streaming needs; full = the flag set of TokenWing's own Ling command, adapted
 #            (no CUDA-only parts, no data that our file does not carry), plus its flags for this model family
@@ -29,6 +30,7 @@ WAIT=${WAIT:-900}
 MEMMAX=${MEMMAX:-$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) / 1024 - 3072 ))}
 export DO_NOT_TRACK=1
 [ -f /etc/profile.d/rocm.sh ] && source /etc/profile.d/rocm.sh
+[ -f /etc/profile.d/cuda.sh ] && source /etc/profile.d/cuda.sh
 AMD_SYS=$(for c in /sys/class/drm/card?/device; do [ "$(cat "$c/vendor" 2>/dev/null)" = 0x1002 ] && echo "$c"; done | head -1)
 PORT=9941
 DIR=/ai/llama.cpp-vkfix/test-logs
@@ -37,7 +39,7 @@ PIDF=$DIR/tw1.pid
 mkdir -p $DIR
 
 mem() {
-    echo "$1: AMD $(( $(cat "$AMD_SYS/mem_info_vram_used") / 1048576 )) of 16368 MiB | AMD overflow into system RAM $(( $(cat "$AMD_SYS/mem_info_gtt_used") / 1048576 )) MiB | process RAM $(( $(ps -o rss= -p "$(cat $PIDF 2>/dev/null)" 2>/dev/null || echo 0) / 1024 )) MiB | system: $(free -m | awk 'NR==2 {printf "used %d, file cache %d, available %d MiB", $3, $6, $7}')"
+    echo "$1: NVIDIA $(nvidia-smi --query-gpu=memory.used --format=csv,noheader) of 5758 MiB | AMD $(( $(cat "$AMD_SYS/mem_info_vram_used") / 1048576 )) of 16368 MiB | AMD overflow into system RAM $(( $(cat "$AMD_SYS/mem_info_gtt_used") / 1048576 )) MiB | process RAM $(( $(ps -o rss= -p "$(cat $PIDF 2>/dev/null)" 2>/dev/null || echo 0) / 1024 )) MiB | system: $(free -m | awk 'NR==2 {printf "used %d, file cache %d, available %d MiB", $3, $6, $7}')"
 }
 
 stop() {

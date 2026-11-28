@@ -694,3 +694,53 @@ launches off; Vulkan from plain llama.cpp's `GGML_VK_PERF_LOGGER`):
 
 Big matrix steps cost the same. Small steps cost about three times more on ROCm, as measured with Inkling the
 night before. A token has several thousand small steps.
+
+## 2026-11-28 20:55 to 21:15, Qwen3.8-Flash-Next: both cards in TokenWing, and ROCm against Vulkan
+
+Two-card build of TokenWing: `/ai/tokenwing/build-dl` (ROCm and CUDA as loadable modules; configure flags as the
+ROCm build plus `-DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON
+-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75`). It lists `CUDA0` (GTX 1660 SUPER) and `ROCm0` (RX 6950 XT).
+All rows: 3-bit file, 8K context, 12 threads, flags of profile `full` plus `--moe-stream-hip-mmvq 1
+--moe-stream-hc-silu 1 --moe-stream-hc-q8 1 --moe-stream-hip-sync 1`.
+
+| TokenWing setup | Read | Write |
+|---|---|---|
+| Two-card build, AMD card only (`--device ROCm0`) | 155 | 28.1 |
+| Both cards, the 1660 runs whole layers 45 to 47 (`--device ROCm0,CUDA0 -ts 1,0 --moe-stream-gpu-layers-device CUDA0=auto`) | 133 | 27.0 |
+| Both cards, the 1660 holds only the experts of layers 0, 1, 8, 10, 13 (`CUDA0=8,10,13,0,1`) | 104 | 27.2 |
+| ROCm build, AMD only, look 1 layer ahead (`--moe-stream-lookahead 1`) | 153 | **29.9** |
+| ROCm build, AMD only, no look-ahead (`--moe-stream-lookahead 0`) | 155 | **29.9** |
+| Same, and `--moe-stream-prefetch 0` | 158 | 28.0 |
+
+Both cards work together in one TokenWing process, in both arrangements, with no errors. It is not faster: the
+AMD card's own work under ROCm sets the speed, the processor already waits for it, so moving experts off the
+processor gains nothing, and every layer on the 1660 adds a hand-over.
+
+Plain llama.cpp `8e23278c7`, the same engine on both paths (third run of each, file cache warm):
+
+| Setup | Vulkan: write | ROCm: write |
+|---|---|---|
+| Automatic fit | 21.3 | 19.8 |
+| `-cmoe --moe-cache-mib 9500 --moe-cache-cpu-share 1` | 25.1 | 23.3 |
+
+So for this model ROCm is about 7% slower than Vulkan in the same engine (with Inkling it was 35 to 41%), because
+here the card is only part of each token. TokenWing on ROCm (29.9) is ahead of both.
+
+ROCm profile of TokenWing grouped by part of the model (`GGML_CUDA_PROFILE=1`, per written token; profile mode
+adds an event per node, so the absolute times are too high, the shares are what counts):
+
+| Group | ms per token | Steps per token |
+|---|---|---|
+| Hyper-connection (named steps only) | 9.4 | 716 |
+| Unnamed small steps (add 315, unary 298, scale 228, small matrix 166 per token) | 11.0 | 1,165 |
+| Steps that work on 2 or more rows (norms over the four streams, state blocks, weighted sums) | 11.2 | 1,369 |
+| Router and shared expert | 6.5 | 466 |
+| Views and reshapes (cost nothing in a normal run) | 3.1 | 693 |
+| Prediction of the next experts | 2.8 | 316 |
+| State blocks | 2.7 | 106 |
+| Experts in the card pool | 2.5 | 115 |
+| Full attention | 1.7 | 59 |
+| Output head | 0.9 | 1 |
+
+About 4,000 real launches per written token. The hyper-connection machinery (two mixes per layer over four
+streams: norm, down and up matrix, gate, inject, combine, adds) is the largest part and the first thing to merge.
