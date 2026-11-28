@@ -638,3 +638,59 @@ Where the time goes (automatic fit, about 47 ms per token):
 
 Not done: per-step profile of the processor side, 65K and 131K context, long prompts, chat-style test, the 8-bit
 lookup table, TokenWing (built and file repacked, not run), the 4-bit file.
+
+## 2026-11-28 20:25 to 20:50, Qwen3.8-Flash-Next with TokenWing on ROCm (3-bit file, AMD card alone)
+
+TokenWing commit `2397632` (release 0.2.0), ROCm build `/ai/tokenwing/build-hip`, started with
+`bench/start-tokenwing.sh`, the repacked file `...UD-IQ3_XXS.tokenwing.gguf` (same weights), 8K context, short
+prompt (272 tokens), 256 tokens written, best of the warm runs. The download was still running.
+
+One more plain llama.cpp number first: `-cmoe --moe-cache-mib 7000 --moe-cache-cpu-share 1` gives 22.0 write
+(9.5 GB gave 25.1).
+
+| TokenWing setup | Read | Write |
+|---|---|---|
+| Basic flags only (`--moe-stream model`) | 172 | 19.0 |
+| Full flag set (profile `full` of the script), 6 threads | 133 to 155 | **27.1 to 27.2** |
+| + its small card extras (`GGML_CUDA_*`) and sampling on the card | 155 | 27.4 |
+| 8 threads | 156 | 27.6 |
+| 12 threads | 155 | 28.1 |
+| 4 whole expert layers on the card instead of 8 (pool of 73 experts per layer) | 130 | 27.9 |
+| 0 whole layers (pool of 109 experts per layer) | 135 | 27.7 |
+| 11 whole layers (does not fit; it fell back to fewer) | 157 | 25.4 |
+| ROCm: wait by polling (`HSA_ENABLE_INTERRUPT=0`) | 155 | 26.4 |
+| ROCm: polling + `HIP_FORCE_DEV_KERNARG=1` | 155 | 26.3 |
+| ROCm: one hardware queue (`GPU_MAX_HW_QUEUES=1`) | 154 | 27.1 |
+| Card graph optimizer (`GGML_CUDA_GRAPH_OPT=1`) | 155 | 27.2 |
+| Recorded launches off (`GGML_CUDA_DISABLE_GRAPHS=1`) | 156 | 26.1 |
+| Merged hyper-connection steps (`--moe-stream-hc-silu 1 --moe-stream-hc-q8 1`) | 155 | 27.9 |
+| + AMD matrix kernel (`--moe-stream-hip-mmvq 1`) | 156 | 27.6 |
+| + spin before wait (`--moe-stream-hip-sync 1`) | 156 | 27.7 |
+| + 12 threads | 155 | **28.9** |
+
+Default placement: 8 whole expert layers on the card (layers 0 to 7), a pool of the 44 most-used experts per layer
+for the other 40 layers on the card (3.5 GiB), and all 512 experts of those 40 layers in system memory (39.3 GiB
+of pools). Hit rate 100%: nothing is read from the SSD while it writes. Load time 10 to 20 s.
+
+Where TokenWing's time goes (its own accounting, `--moe-stream-timing 1`, 33.5 ms per token at 28.2 tok/s):
+
+- The card is busy 29.1 ms per token.
+- The processor computes for 12.3 ms per token.
+- Hand-overs take 20.1 ms per token, of which 18.9 ms is the processor waiting for the card.
+- These overlap. The card is busy 87% of the time, so the card side under ROCm sets the speed. That is why
+  thread counts and the split of card memory change almost nothing.
+- 211 of the 400 expert picks per token in the streamed layers are served by the pool on the card (53%).
+
+ROCm against Vulkan, same card, per step (ROCm from TokenWing's `GGML_CUDA_PROFILE=1`, which switches recorded
+launches off; Vulkan from plain llama.cpp's `GGML_VK_PERF_LOGGER`):
+
+| Step | ROCm, µs | Vulkan, µs |
+|---|---|---|
+| Add, scale, sigmoid and similar | 7.3 to 7.5 | 1.9 to 2.4 |
+| RMS norm | 9.0 | 6.0 |
+| Hyper-connection matrix steps (8-bit, 10240 x 320) | 18 to 22 | 8 to 9 |
+| Attention and state matrix steps (6-bit) | 32 to 59 | 30 to 53 |
+| Output head | 939 | 944 |
+
+Big matrix steps cost the same. Small steps cost about three times more on ROCm, as measured with Inkling the
+night before. A token has several thousand small steps.
