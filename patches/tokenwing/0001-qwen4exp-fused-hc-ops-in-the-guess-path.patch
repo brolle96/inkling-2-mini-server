@@ -12,7 +12,7 @@ index e69f4ce..2243dc2 100644
          ggml_tensor * build_layer_attn(
                llm_graph_input_attn_kv * inp_attn,
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index a721e12..b520333 100644
+index a721e12..05fa6fb 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -406,12 +406,14 @@ llama_model_qwen4exp::graph::build_hc_mix(
@@ -47,21 +47,28 @@ index a721e12..b520333 100644
      } else {
          w = ggml_reshape_3d(ctx0, w, 1, hc, nt);
  
-@@ -670,19 +674,25 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
+@@ -670,19 +674,31 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
          // layer's gated shared expert, scattered as the layer's combine does it (base), mixed with X's FFN hyper-connection
          // weights. The shared expert is then built before the routed experts
          llm_graph_moe_guess g = moe_guess_routers(model, il);
 +        static const bool guess_hc_fused = getenv("MOE_STREAM_GUESS_HC_FUSED") && atoi(getenv("MOE_STREAM_GUESS_HC_FUSED")) != 0;
++        static const bool shexp_first_only = getenv("MOE_STREAM_SHEXP_FIRST_ONLY") && atoi(getenv("MOE_STREAM_SHEXP_FIRST_ONLY")) != 0;
          ggml_tensor * shexp = nullptr;
          ggml_tensor * base  = nullptr;
          if (g.want_shared) {
              shexp = build_layer_shexp(cur, il);
 -            // il -1: the plain ops (no fused node registered for a tensor the graph may not use)
+-            base  = shexp ? build_hc_combine(res_hc, shexp, ffn_mix.inject, -1) : res_hc;
 +            // il -1: no fused node registered for a tensor the graph may not use. MOE_STREAM_GUESS_HC_FUSED=1 still
 +            // builds the fused ops here (the layer's own mixes have already shown that the backend runs them)
-+            hc_guess_fused = guess_hc_fused;
-             base  = shexp ? build_hc_combine(res_hc, shexp, ffn_mix.inject, -1) : res_hc;
-+            hc_guess_fused = false;
++            // MOE_STREAM_SHEXP_FIRST_ONLY=1: the shared expert is still built first (so the GPU computes it while the CPU
++            // computes the routed experts), but no guess input is made from it: the guess reads this layer's own router
++            // input, without the extra hyper-connection combine and mix on the GPU
++            if (!shexp_first_only) {
++                hc_guess_fused = guess_hc_fused;
++                base  = shexp ? build_hc_combine(res_hc, shexp, ffn_mix.inject, -1) : res_hc;
++                hc_guess_fused = false;
++            }
          }
          static const bool guess_attn_mix = getenv("MOE_STREAM_TEST_GUESS_IN_ATTN") && atoi(getenv("MOE_STREAM_TEST_GUESS_IN_ATTN")) != 0;
          const llm_graph_guess_in_fn guess_in = [&, base](int X) {

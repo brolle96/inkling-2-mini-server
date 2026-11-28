@@ -929,3 +929,35 @@ card (about 0.2 to 0.5 ms, partly overlapped). 48 layers give 37 to 55 ms per to
 daily port 9931, model name `Qwen3.8-Flash-Next`, 196K context, both cards, same API key as the daily server.
 Checked through the port: a tool call comes back correctly, thinking is separated from the answer. OpenCode on the
 Mac lists it as `llama/Qwen3.8-Flash-Next`.
+
+## 2026-11-28 23:20 to 23:50, 4-bit Qwen3.8-Flash-Next: last checks on the processor side and on the prediction work
+
+All at 8K, both cards (the 1660 holds the experts of layers 5, 6, 7), short repeated prompt.
+
+| Change | Write, tok/s | Card busy | Processor |
+|---|---|---|---|
+| 12 threads (reference) | 25.8 to 26.0 | 28.2 ms | 13.2 ms |
+| 14 threads | 25.4 to 25.8 | 28.2 ms | 13.8 ms |
+| 16 threads | 25.6 to 25.8 | 28.2 ms | 13.7 ms |
+| 20 threads | 24.0 to 24.1 | 28.2 ms | 14.5 ms |
+| 12 threads + huge pages for the expert pools (`--moe-stream-hugepages 1`) | 24.8 to 25.1 | 28.2 ms | 13.7 ms |
+| Shared expert first but a cheap prediction (`MOE_STREAM_SHEXP_FIRST_ONLY=1`, part of patch 1 now) | 24.4 to 24.5 | 26.5 ms | 13.8 ms |
+
+- The processor's expert work does not get faster with more threads or huge pages: it is at the speed of the system
+  memory. The memory is four DDR4 modules (8 + 16 GiB per channel, mixed kits) running at 3200 MT/s in dual channel.
+- Less prediction work lowers the card's time by 1.6 ms, but the token gets 1.5 ms slower: the processor then waits
+  longer for the card. The engine's parts are balanced against each other; cutting one alone does not help.
+
+Profile of a 2-token call against a 1-token call (`llama-moe-decode-batch` with `GGML_PROFILE=1
+GGML_PROFILE_HANDOFF=1 MOE_STREAM_PROFILE_TOKENS=1`; the profiler slows both):
+
+| Tokens per call | Total | Processor | Card | Copies | Waits |
+|---|---|---|---|---|---|
+| 1 | 54.2 ms | 31.8 | 28.4 | 3.6 | 17.2 |
+| 2 | 85.7 ms | 43.8 | 33.8 | 6.9 | 32.2 |
+
+With one token the processor and the card overlap (31.8 + 28.4 is more than the 54.2 total). With two tokens they
+do not (43.8 + 33.8 is less than the 85.7 total): TokenWing runs a call of several tokens through its prompt path,
+where they take turns. The card's own time grows by only 5 ms for the second token, so a multi-token call could
+cost about 24 + 13 ms per token if it used the overlap of the one-token path. That is the change that would make a
+draft head pay; it is deep work in the engine.
