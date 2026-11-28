@@ -187,3 +187,27 @@ Self-check on `Vulkan1`: TOPK_MOE 694/694, ARGSORT 101/101, TOP_K 534/534, DEPTH
 Output checksum `d0670fbcb6`: identical to the unfused Vulkan build again.
 Profile (AMD alone, writing): 14.6 ms per token with the logger on; small steps 5.9 ms (41%).
 Patch series re-verified: base commit + 6 patch files gives a tree identical to `/ai/llama.cpp-fusion`.
+
+## 2026-11-28, long-context profile with the current best build
+
+Setup: `/ai/llama.cpp-fusion` (all six patches), `--device CUDA0,Vulkan1 -ts 6,43`, context 196608, prompt of 103,065 tokens, 200 tokens written.
+
+| | Value |
+|---|---|
+| Read (average over the whole prompt) | 303 tok/s |
+| Write with 103K tokens in context | 30.2 tok/s (33.2 ms per token) |
+| Memory | NVIDIA 5,447 of 5,758 MiB, AMD 15,713 of 16,368 MiB |
+
+Where a written token's time goes at 103K (AMD part from `GGML_VK_PERF_LOGGER`, NVIDIA part by subtraction):
+
+| Part | ms per token |
+|---|---|
+| AMD: attention over the context (6–7 full-attention steps at ~456 µs, 35 sliding-window steps at ~22 µs) | 4.0 |
+| AMD: expert matmuls | 4.5 |
+| AMD: attention-weight matmuls and output head | 4.2 |
+| AMD: small steps | 8.0 |
+| NVIDIA: its 6 layer steps (about 8 ms at short context) | about 13 |
+
+- The AMD full-attention kernel moves ~225 MB of 8-bit cache per step in 456 µs: ~490 GB/s, about 86% of the card's 576 GB/s.
+- The NVIDIA card costs ~1.3 ms per layer step against ~0.31 ms on the AMD card; its full-attention layer 5 adds ~5–6 ms per token at 103K.
+- Late in the prompt, reading is 71% attention, 14% experts, 16% everything else.

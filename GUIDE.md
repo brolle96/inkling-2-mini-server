@@ -535,6 +535,16 @@ way).
   (5.9 ms). Largest unfused groups left: RMS_NORM_MUL (152 per token, 0.68 ms), CONT (200, 0.42 ms), SET_ROWS (96),
   the expert-score matmul (48, 0.20 ms), the relative-bias table matmul (48, 0.19 ms), MUL (106), the sink
   projection (48), PAD (48), and the four small KV-rotation matmuls per layer.
+- **Long context (2026-11-28, current best build, 6 layers on NVIDIA, 196K layout, 103K tokens in context):**
+  read 303, write 30.2 (33.2 ms per token). Of that, the AMD card's 42 layer steps take ~20 ms: attention over the
+  context 4.0 ms, expert matmuls 4.5 ms, attention-weight matmuls and output head 4.2 ms, small steps 8.0 ms. The
+  NVIDIA card's 6 layer steps take the other ~13 ms (they take ~8 ms at short context).
+  - The AMD card's full-attention kernel reads the 8-bit cache at ~490 GB/s, about 86% of the card's memory speed
+    (456 µs per full-attention step at 103K). There is little left to gain there.
+  - The NVIDIA card is the weak point at high context: ~1.3 ms per layer step against ~0.31 ms on the AMD card, and
+    its one full-attention layer (layer 5) adds ~5–6 ms per token at 103K.
+  - Reading a long prompt is 71% attention late in the prompt, so it is bound by memory speed; the practical lever
+    is not re-reading (prompt cache settings), not a faster kernel.
 - Lesson: a kernel that does a reduction inside one work group is bound by memory round trips per worker, not by
   arithmetic. Fewer sequential steps per worker (wider groups, or loads issued together) is what speeds it up.
 - **Reading a 508-token batch:** NVFP4 expert matmuls 40%, attention 12%, other big matmuls ~15%, small operations ~32%.
@@ -578,6 +588,9 @@ way).
    selection via upstream PR #32957 (64.8 → 67.5). Next: write further fused steps for Vulkan (attention-prep chain:
    norm + weight, relative-bias table, sink, KV rotation and store; grouped attention matmuls; residual adds),
    each with a `test-backend-ops` case and an identical-output check (target 70–100 write).
+2a. High-context work (new, from the long-context profile): keep full-attention layers off the NVIDIA card
+    (needs placement by physical layer: upstream PR #33058 or our own map), profile and speed up the NVIDIA
+    card's 6 layers (CUDA side), and shrink the AMD card's working buffers so fewer layers need the NVIDIA card.
 3. Write an integer-dot NVFP4 shader for prompt reading (target up to ~2x read).
 4. Test Qwen3.8-Flash-Next when the download completes (stock llama.cpp first; expected 15–25 write).
 5. Decide whether to test an existing ROCm engine on the AMD card as a rival to beat.
