@@ -151,3 +151,21 @@ Output check (`bench/probe_tokens.py` + `bench/compare_probes.py`, 256 tokens, t
 | Same build twice (static vs dynamic) | all 256 | 0 | 0 | 0 |
 
 So the patched build is not character-identical to the unfused Vulkan build, but it differs by no more than two accepted backends differ from each other.
+
+## 2026-11-28, our second patch: wider work groups for the depth-mix and loop-controller kernels
+
+Patch file: `patches/0002-vulkan-wider-workgroups-for-depth-mix-and-loop-ctrl.patch` (`BLOCK_SIZE` 256 → 1024, `MAX_SG` 64 → 256 in `inkling2_depth_mix.comp` and `inkling2_loop_ctrl_down.comp`).
+
+Why: the fused depth mix ran as one work group of 256 invocations; with n = 2304 each invocation loops 9 times, and each loop waits on memory. 1,024 invocations (the card's maximum) cut that to 3 loops.
+
+| Setup | Patch 1: read / write | + patch 2 |
+|---|---|---|
+| AMD alone, 8192 | 943 / 62.1 | 925 / 64.8 |
+| 2 layers on NVIDIA, 32768 | 766 / 59.8 | 755 / 61.7 |
+| 4 layers on NVIDIA, 131072 | 659 / 57.0 | 658 / 57.6 |
+| 6 layers on NVIDIA, 196608 | 578 / 45.9 | 574 / 46.0 |
+
+Per launch: fused DEPTH_MIX 14.8 → 10.2 µs (and 10.9 → 8.9 µs for its second variant); fused LOOP_CTRL 7.3 → 6.9 µs.
+Profile (AMD alone, writing): 15.4 ms per token with the logger on, 2,592 launches; small steps 6.7 ms (43%).
+Self-check: DEPTH_MIX 22/22, LOOP_CTRL 4/4, SHORT_CONV 121/121, L2_CLIP 16/16, SITU 4/4. Output checksum unchanged from patch 1 (`35ee86278c`).
+The patch series was re-verified: base commit + 5 patch files gives a tree identical to `/ai/llama.cpp-fusion`.

@@ -1,0 +1,31 @@
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/inkling2_depth_mix.comp b/ggml/src/ggml-vulkan/vulkan-shaders/inkling2_depth_mix.comp
+index 2a310ab0d..9e57c916a 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/inkling2_depth_mix.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/inkling2_depth_mix.comp
+@@ -8,9 +8,9 @@ layout (binding = 1) readonly  buffer CUR   { float data_cur[];   };
+ layout (binding = 2) readonly  buffer QUERY { float data_query[]; };
+ layout (binding = 3) writeonly buffer DST   { float data_dst[];   };
+ 
+-#define BLOCK_SIZE 256
++#define BLOCK_SIZE 1024
+ #define MAX_ROWS 16
+-#define MAX_SG 64
++#define MAX_SG 256
+ layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+ 
+ layout (push_constant) uniform parameter {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/inkling2_loop_ctrl_down.comp b/ggml/src/ggml-vulkan/vulkan-shaders/inkling2_loop_ctrl_down.comp
+index 98612d0fe..a0e6a1f57 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/inkling2_loop_ctrl_down.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/inkling2_loop_ctrl_down.comp
+@@ -8,8 +8,8 @@ layout (binding = 1) readonly  buffer MSG  { float data_msg[];  };
+ layout (binding = 2) readonly  buffer W    { float data_w[];    };
+ layout (binding = 3) writeonly buffer GATE { float data_gate[]; };
+ 
+-#define BLOCK_SIZE 256
+-#define MAX_SG 64
++#define BLOCK_SIZE 1024
++#define MAX_SG 256
+ layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+ 
+ layout (push_constant) uniform parameter {

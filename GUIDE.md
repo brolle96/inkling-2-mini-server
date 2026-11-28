@@ -322,7 +322,7 @@ instead of uploading them (faster when host RAM reads beat PCIe uploads).
 | Item | State |
 |---|---|
 | Main server (`run-server`, port 9931, `models.ini`) | **Unchanged.** Still the original build and presets. Inkling there still writes at ~14 tok/s. |
-| Inkling 2 Mini on a test build, both cards | **Works.** Read 578–943, write 46–62 depending on layout (was 65 / 14). Best so far: `llama.cpp-fusion` + our short-conv patch. |
+| Inkling 2 Mini on a test build, both cards | **Works.** Read 574–925, write 46–65 depending on layout (was 65 / 14). Best so far: `llama.cpp-fusion` + our two patches. |
 | Goal | Custom software for this machine for maximum speed. Realistic target on the RX 6950 XT: ~90–115 write, ~1,800–2,200 read (analysis, not yet reached). |
 | Baseline rule | Inkling 2 Mini is the minimum coding quality. Weaker models and 3-bit Inkling files are out. |
 | Qwen3.8-Flash-Next | Download in progress to `/ai/models/Qwen3.8-Flash-Next-UD-IQ3_XXS/` (83.6 GB, line speed 12 MB/s). Not tested yet. |
@@ -348,7 +348,7 @@ All are separate from `/ai/llama.cpp`, which is untouched. They are git worktree
 | Path | Contents | Builds |
 |---|---|---|
 | `/ai/llama.cpp-vkfix` (branch `test-vkfix`) | `8e23278c7` + PR #29791 | `build-cuda-vulkan/` static CUDA+Vulkan (`llama-server`, `test-backend-ops`); `build-dl/` dynamic backends: CUDA + **HIP** + Vulkan in one process |
-| `/ai/llama.cpp-fusion` (branch `test-fusion`) | the above + upstream #33186 (tau expand) + commits `935b36b99` and `750346131` from closed draft PR #33116 (Vulkan fusions for Inkling) + **our own patch** (uncommitted in the working tree; saved as `patches/0001-vulkan-fuse-short-conv-with-in-place-state.patch` in the project folder on the Mac) | `build-cuda-vulkan/` static CUDA+Vulkan |
+| `/ai/llama.cpp-fusion` (branch `test-fusion`) | the above + upstream #33186 (tau expand) + commits `935b36b99` and `750346131` from closed draft PR #33116 (Vulkan fusions for Inkling) + **our own patches** (uncommitted in the working tree; saved as `patches/0001-…` and `patches/0002-…` in the project repository) | `build-cuda-vulkan/` static CUDA+Vulkan |
 
 Build notes:
 
@@ -464,6 +464,21 @@ at a near-tie (" best" 36.9% vs " m" 36.2%). Vulkan-unfused vs ROCm differ at ex
 amount, and the patched build matches ROCm for all 256 tokens. So it is correct within the normal numerical variation
 between backends, but not character-identical to the unfused Vulkan build.
 
+**Our second patch** (`patches/0002-vulkan-wider-workgroups-for-depth-mix-and-loop-ctrl.patch`): the fused depth-mix
+kernel was the slowest of the five (~15 µs per launch). It ran as one group of 256 parallel workers, each walking
+through 9 values one after another and waiting on memory each time. Raising the group to the card's maximum of 1,024
+workers cuts that to 3 rounds (~10 µs per launch). Same change for the first loop-controller kernel (little effect).
+
+| Setup | Our patch 1: read / write | + patch 2 |
+|---|---|---|
+| AMD alone, 8K | 943 / 62.1 | **925 / 64.8** |
+| 2 layers on NVIDIA, 32K | 766 / 59.8 | **755 / 61.7** |
+| 4 layers on NVIDIA, 131K | 659 / 57.0 | **658 / 57.6** |
+| 6 layers on NVIDIA, 196K | 578 / 45.9 | **574 / 46.0** |
+
+Writing is up to 4% faster; reading is 1–2% slower (the wider groups cost a little on large batches). Output is
+identical to patch 1's. All fused-op self-checks still pass.
+
 ### 6.6 Draft model (speculative decoding)
 
 - File: `/ai/models/dspark-Inkling-2-Mini-Q8_0.gguf` (0.5 GB, from `unsloth/Inkling-2-Mini-GGUF`, folder
@@ -496,6 +511,12 @@ between backends, but not character-identical to the unfused Vulkan build.
   fusions fire. Largest remaining groups per token: fused DEPTH_MIX 1.65 ms (120 launches at ~14 µs, the slowest
   fused kernel), fused LOOP_CTRL 0.70 ms, RMS_NORM_MUL 0.69 ms (152 launches), fused SHORT_CONV 0.43 ms, CONT 0.40 ms
   (200 launches), then SCALE, SIGMOID, SET_ROWS, MUL at ~100 launches each.
+- **Writing, after our second patch:** ~15.4 ms per token; small operations 43% (6.7 ms). Of that, the five fused
+  kernels take 2.7 ms and ~1,900 still-unfused small launches take ~4.0 ms: RMS_NORM_MUL (152 per token), CONT (200),
+  SCALE (101), SIGMOID (96), SET_ROWS (96), MUL (106), and the per-layer attention-prep and expert-router chains
+  (five small matmuls, ARGSORT, PAD, SUM_ROWS, DIV at 48 per token each).
+- Lesson: a kernel that does a reduction inside one work group is bound by memory round trips per worker, not by
+  arithmetic. Fewer sequential steps per worker (wider groups, or loads issued together) is what speeds it up.
 - **Reading a 508-token batch:** NVFP4 expert matmuls 40%, attention 12%, other big matmuls ~15%, small operations ~32%.
   llama.cpp's Vulkan backend has no integer-dot shader for NVFP4 (it converts to 16-bit floats first).
 
@@ -533,7 +554,8 @@ between backends, but not character-identical to the unfused Vulkan build.
 ### 6.10 Next steps
 
 1. ~~Make the SHORT_CONV fusion fire in `llama.cpp-fusion`~~ **Done 2026-11-28:** 56.0 → 62.1 write on the AMD card (§6.5).
-2. Write further fused steps for Vulkan (post-projection chain, grouped attention matmuls, router, residual adds),
+2. In progress. Done so far: wider work groups for depth mix and loop controller (62.1 → 64.8 write). Next: write
+   further fused steps for Vulkan (attention-prep chain, expert-router chain, grouped attention matmuls, residual adds),
    each with a `test-backend-ops` case and an identical-output check (target 70–100 write).
 3. Write an integer-dot NVFP4 shader for prompt reading (target up to ~2x read).
 4. Test Qwen3.8-Flash-Next when the download completes (stock llama.cpp first; expected 15–25 write).

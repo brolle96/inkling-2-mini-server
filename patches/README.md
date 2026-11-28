@@ -13,6 +13,7 @@ The patched llama.cpp used on the server is: one upstream commit, plus the patch
 | 2 | `upstream/0002-pr33186-inkling2-expand-tau-after-embeddings.patch` | Small Inkling graph fix. | llama.cpp pull request 33186 by anujj, merged upstream 2026-11-28 |
 | 3 | `upstream/0003-pr33116-vulkan-inkling2-fusions.patch` | Merges Inkling's small steps on Vulkan: short conv, depth mix, loop controller, L2 clip, SITU. | llama.cpp pull request 33116 by David Heinemeier Hansson, closed draft; two commits, with two merge conflicts resolved by hand |
 | 4 | `0001-vulkan-fuse-short-conv-with-in-place-state.patch` | **Ours.** Lets the short-conv merge run when the model reads its recurrent state in place, and adds tests for that case. | this project |
+| 5 | `0002-vulkan-wider-workgroups-for-depth-mix-and-loop-ctrl.patch` | **Ours.** Runs the depth-mix and first loop-controller kernels with 1,024 workers per group instead of 256, so each worker waits on memory fewer times. | this project |
 
 The files under `upstream/` are other people's work from llama.cpp, which is MIT licensed. They are kept here so the
 tree can be rebuilt even if those pull requests change. When upstream merges one of them, drop it and move `BASE`
