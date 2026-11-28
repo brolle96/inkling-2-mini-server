@@ -530,6 +530,59 @@ Sources: github.com/runmyai/tokenwing (README, docs/adding-a-model.md, how-it-wo
 building.md, issues 20 and 25, pull 73), huggingface.co/runmyai/Qwen3.8-Flash-Next-TokenWing,
 huggingface.co/Grawnch/Qwen3.8-Flash-Next-WV-v5-3.5bpw-TokenWing, huggingface.co/bartowski/Qwen3.8-Flash-Next-GGUF.
 
+### 2.9 Higher-precision files (second round)
+
+"Without table" is the size that has to be in memory or streamed; the lookup table always stays on the SSD. Our
+memory holds about 62 GB of weights (decimal GB, the same unit as the download sizes).
+
+| Publisher and file | Download, GB | Without table, GB | Fits in memory? | Quality numbers |
+|---|---|---|---|---|
+| Unsloth UD-IQ3_XXS (ours) | 83.6 | 54.8 | yes | 85.4% / 0.165 |
+| ISTA-DASLab GSQ-RCO IQ3_S | 83.6 | 54.8 | yes | LiveCodeBench 86.86 (full model 87.43 in the same test) |
+| Unsloth UD-Q3_K_XL | 89.5 | 60.7 | just | 88.3% / 0.107 |
+| Unsloth UD-IQ4_XS | 93.7 | 64.9 | about 3% over | 89.6% / 0.084 |
+| Unsloth UD-Q4_K_XL | 111.3 | 82.5 | about 24% over | 92.3% / 0.047 |
+| Unsloth UD-Q5_K_XL | 158.3 | about 104 | about 40% over | 93.7% / 0.030 |
+| Unsloth Q8_0 | 188.2 | about 134 | more than half over | 94.1% / 0.027 |
+| ISTA-DASLab "Coder" (half of the experts removed) | 58.4 | 29.6 | yes, mostly on the cards | SWE-bench Verified 79.2 (full model 82.8) |
+
+The percentages are Unsloth's "same first choice as the full model"; the second number is the divergence.
+
+What the numbers mean:
+
+- **Unsloth's scale tops out at about 94%.** Their 5-bit, 6-bit and 8-bit files all reach about 94% and 0.027, so
+  there is a floor in their test that the weights do not cause. Our file's 85.4% is against that ceiling, not
+  against 100%. The 4-bit file (92.3%) is close to the ceiling; above 4 bits there is little left to gain.
+- **No publisher gives coding scores per precision.** ISTA's LiveCodeBench numbers hardly change between their
+  3-bit files and the full model. Unsloth publishes one point only: their 1-bit file scores DeepSWE 54.0 against
+  58.7 for the full model.
+- **The lookup table's precision matters for 4-bit files.** Measured by AesSedai on the same weights: a 4-bit file
+  with a 4-bit table has a divergence of 0.043, with an 8-bit table 0.034. For a 3-bit file the gain is small
+  (0.167 to 0.160). Unsloth offers the table alone at 8 bits: 54.4 GB, a separate file for `--ple`. It stays on
+  the SSD, so it costs no memory. How exactly it replaces part 4 of a split file has to be tried.
+- One user kept 3-bit experts but used 8-bit for everything else (about 5 GB) and saw fewer wrong claims; weak
+  statistics.
+
+User reports:
+
+- UD-IQ4_XS finished a real task 17% faster than UD-IQ3_XXS and added no new bug, while IQ3_XXS "fixed one bug,
+  broke another" (Unsloth discussion 112).
+- The word-repeating fault is reported for UD-IQ3_XXS, and "sometimes" for UD-IQ4_XS (discussion 118).
+- UD-IQ4_XS at 100K context: the thinking was replaced by unrelated text; workaround `preserve_thinking: false`
+  (discussion 101).
+- ISTA IQ3_S against UD-IQ4_XS: UD-IQ4_XS was better on tool-call text (Strata issue 6143).
+
+The "Coder" build: keeps 256 of the 512 experts, chosen on coding and agent data. Only 29.6 GB without the table,
+so it would run mostly on the cards and fast. But users report loops at about 50K context (the author confirms),
+factual knowledge dropped by half in one test, and other languages break. Not for long agent sessions as it is.
+
+ISTA's files are standard GGUF and run in stock llama.cpp. Official FP8 and NVIDIA's NVFP4 builds exist but only
+for vLLM, not llama.cpp.
+
+Sources: unsloth.ai/docs/models/qwen3.8-next, huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF (discussions 101,
+112, 118), huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF and ...-Coder-GGUF,
+huggingface.co/AesSedai/Qwen3.8-Flash-Next-GGUF, github.com/Niko1221/Strata/issues/6143.
+
 ## 3. Summary and plan
 
 ### 3.1 The research questions, answered
@@ -573,8 +626,42 @@ Not in the first test: the expert cache, ROCm, tandem.cpp, the long coding run.
 ### 3.4 Decisions for the owner
 
 1. When the Inkling server may be stopped for the first test.
-2. A bigger file, after the first test has shown the real memory margin. Candidates: Unsloth UD-Q3_K_XL (89.5 GB,
-   needs about 5,600 MiB more memory than our file, small margin) and ISTA-DASLab IQ3_S (83.6 GB, same size as
-   ours, another method, liked by users). Each is a download of about two hours.
+2. Which bigger file to download (see 3.5).
 3. Installing the coding test (Harbor and a container tool) on the Mac or on the server.
-4. Building tandem.cpp with ROCm as a rival, after the stock baseline.
+4. Which streaming engine to try on the AMD card: TokenWing (ROCm package) or tandem.cpp (ROCm build by hand).
+
+### 3.5 After the second round: higher precision and streaming engines
+
+What changed:
+
+- **Streaming engines are worth it.** Measured by others: two to three and a half times faster writing than plain
+  llama.cpp when a model spills to the SSD, and about ten times faster prompt reading (2.7). Our SSD is fast
+  enough: 4,300 MiB/s for expert-sized reads (1.5).
+- **Nothing is proven on our cards.** Every number is from NVIDIA hardware. On the AMD card both engines need
+  ROCm. Whether they can also use the NVIDIA card next to it is not documented anywhere.
+- **TokenWing has no ready-made higher-precision file**, but its repack tool takes any ordinary GGUF, also the
+  file we have (2.8). tandem.cpp reads ordinary GGUF files directly.
+- **The 4-bit file is the real step up in quality** (2.9): 92.3% against 85.4% for ours, close to the ceiling of
+  Unsloth's scale. With it, an 8-bit lookup table is worth adding.
+- **DeepSeek V4.1 Flash is out.** At 4 bits it is a 501 GB file and would write at about 1 to 2 tok/s here (my
+  estimate from the SSD speed). At 233 GB it is a 1-bit file.
+
+Expected writing speed here (estimates; nothing measured on this machine):
+
+| File | Plain llama.cpp | Streaming engine, if it works on our cards |
+|---|---|---|
+| Ours, 3-bit (fits) | 12 to 24 | perhaps 25 to 50 |
+| UD-IQ4_XS (3% over) | a little less than the above | 20 to 35 |
+| UD-Q4_K_XL, 4-bit (24% over) | about 10 to 14, prompt reading about 35 | 15 to 25 |
+
+Recommended order:
+
+1. **Baseline with the file we have** in stock llama.cpp (the first test of 3.3).
+2. **Try a streaming engine with the same file**, on the AMD card through ROCm. tandem.cpp first (no repack, the
+   best measured numbers, one user report on our card generation), then TokenWing (merge and repack our file,
+   switch its data sending off). No download is needed for either. This step shows whether such an engine works
+   on this machine at all.
+3. **Download the 4-bit file** (Unsloth UD-Q4_K_XL, 111.3 GB, about 2.6 hours) and the 8-bit lookup table (54.4 GB,
+   about 1.3 hours). The download can run during steps 1 and 2. If no streaming engine works here, the 4-bit file
+   still runs in plain llama.cpp, only slowly; then UD-IQ4_XS (93.7 GB) is the fallback.
+4. **Coding test** of the best setup against Inkling 2 Mini (2.2).
