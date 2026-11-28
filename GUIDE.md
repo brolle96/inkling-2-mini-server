@@ -585,6 +585,38 @@ What this changes:
 - NVIDIA clock lock: +2.5%. `GGML_CUDA_DISABLE_GRAPHS` / `..._FUSION`: see the NVIDIA checks in `bench/results.md`
   (measured before the clock fix).
 
+### 6.5a Goal: 196K context and 60 tokens per second (set by the owner 2026-11-28)
+
+<!-- GOAL-STATUS-START -->
+**State:** reached on the standard test, with almost no margin: `-ts 6,43` at 196608 context writes at 60.4 tok/s
+(60.6, 60.3, 60.4) and reads at 584, with `perf-mode on`. Work in progress to get a safe margin.
+<!-- GOAL-STATUS-END -->
+
+The command for that state:
+
+```bash
+/ai/llama.cpp-fusion/build-cuda-vulkan/bin/llama-server -m /ai/models/Inkling-2-Mini-UD-Q4_K_M.gguf \
+  --device CUDA0,Vulkan0 -ts 6,43 -ngl all --split-mode layer -c 196608 \
+  -ctk q8_0 -ctv q8_0 -fa on --load-mode none -t 6 -tb 20 -b 512 -ub 512 --jinja --parallel 1
+```
+
+What was found on the way (numbers in `bench/results.md`):
+
+- **Memory at 196K.** AMD card: 11.9 GB model, 2.9 GB context memory, 0.7 GB working space. NVIDIA card: 3.5 GB
+  model, 0.4 GB context memory, 1.4 GB working space. The working space is mostly the attention mask (batch x
+  context), which is why the full-attention layer 5 is expensive on the small card.
+- **Five layers on the NVIDIA card (`-ts 5,44`) at 196K** writes at 62.4 but only fits with `-ub 256` (reading
+  drops to 467) and leaves 128 MiB free on the AMD card: not safe. With `-ub 512` it spills into system RAM
+  (133 read / 49.5 write).
+- **Each layer on the NVIDIA card costs about 0.36 ms per token** (0.66 ms per layer step against 0.30 on the AMD
+  card). Six layers cost 2.2 ms of a 16.6 ms token.
+- **AMD side, per token:** big matmuls 7.7 ms (already near the card's memory speed), about 2,000 small launches
+  5.3 ms. The slowest small steps are the depth mix (1.09 ms, 10 µs per launch), the loop controller (0.67 ms)
+  and the weight norm (0.65 ms). A small launch gets slower with every memory read a worker issues in a row.
+- **Plan:** rewrite those shaders so each worker handles four numbers at once and reads every input once
+  (expected about 1 ms per token, 60 → 64 tok/s at 196K); a per-layer device map so that only layers without full
+  attention sit on the NVIDIA card (better speed when the context is full, and room for 262K).
+
 ### 6.6 Draft model (speculative decoding)
 
 - File: `/ai/models/dspark-Inkling-2-Mini-Q8_0.gguf` (0.5 GB, from `unsloth/Inkling-2-Mini-GGUF`, folder
