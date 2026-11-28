@@ -464,3 +464,35 @@ parts from the old one at a near-tie. `bench/probe_tokens.py` + `bench/compare_p
 Both changes move near-ties by the same few points (the depth-mix change only reorders additions and moves one by
 up to 0.14), and the typical difference is around 0.0001 to 0.001. Rounding noise, most likely made visible by the
 8-bit context memory, where a change in the last bit of a value can move a stored number by a whole step.
+
+## 2026-11-28 night, ROCm re-measured with steady clocks ("ROCm step 1")
+
+`perf-mode on`. Stock upstream ROCm build `/ai/llama.cpp/build-hip` (8e23278c7, contains the CUDA/ROCm merges of
+upstream #33060, `GGML_HIP_GRAPHS=ON`), against the current Vulkan build (`/ai/llama.cpp-fusion`, branch `test-loads4`).
+Standard test, 3 runs each.
+
+AMD card alone, 8192 context:
+
+| Build / switch | Read | Write | AMD memory after load |
+|---|---|---|---|
+| ROCm, stock | 1,085.9 | 43.6 | 16,139 MiB |
+| ROCm, recorded launches off (`GGML_CUDA_DISABLE_GRAPHS=1`) | 1,084.0 | 39.4 | 16,139 MiB |
+| ROCm, merged small steps off (`GGML_CUDA_DISABLE_FUSION=1`) | 962.5 | 33.5 | 16,139 MiB |
+| Vulkan, current patched build | 940.2 | **74.3** | 15,844 MiB + 521 MiB overflow |
+
+While ROCm writes: AMD clock 2,600–2,643 MHz, 96–98% busy, 193 W; two processor threads are 95–100% busy. The old
+ROCm number (43.6) was therefore correct; the clock does not flip when the card is that busy. ROCm cuts a token
+into 2 pieces (processor lookup, ROCm0): no detours. Its memory: model 15,360 MiB on the card (469 MiB token table in
+system RAM), working space 205 MiB at 8K.
+
+Both cards, 6 layers on the NVIDIA card (`--device CUDA0,ROCm0 -ts 6,43`, combined build `/ai/llama.cpp-vkfix/build-dl`):
+
+| Context | ROCm: read / write | Vulkan: read / write |
+|---|---|---|
+| 131072 | 638.9 / 41.5 | 585 / 60.4 (before patches 3 and 4; about 64 with them) |
+| 196608 | does not start: the 1,511 MiB working space cannot be allocated on the AMD card | 594 / 63.9 |
+
+Summary: ROCm reads 9–15% faster, writes 35–41% slower, and needs more memory (its working space at 196K is twice
+Vulkan's 738 MiB), so the goal layout does not fit. A written token takes 22.9 ms on ROCm against 13.5 ms on Vulkan.
+About 7.7 ms of each is the big matmuls, the rest is small launches: roughly 6 µs per launch on ROCm against 2 on
+Vulkan (estimate from the totals).

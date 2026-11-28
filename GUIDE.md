@@ -586,6 +586,24 @@ What this changes:
 - NVIDIA clock lock: +2.5%. `GGML_CUDA_DISABLE_GRAPHS` / `..._FUSION`: see the NVIDIA checks in `bench/results.md`
   (measured before the clock fix).
 
+#### ROCm against Vulkan, re-measured with steady clocks (2026-11-28 night)
+
+| Setup | ROCm (stock build): read / write | Vulkan (current patched build): read / write |
+|---|---|---|
+| AMD card alone, 8K | 1,086 / 43.6 | 940 / **74.3** |
+| Both cards, 6 layers on NVIDIA, 131K | 639 / 41.5 | 585 / 60.4 before patches 3–4, about 64 with them |
+| Both cards, 6 layers on NVIDIA, 196K | does not start (out of memory on the AMD card) | 594 / 63.9 |
+
+- ROCm **reads 9–15% faster** but **writes 35–41% slower**, and needs more memory: at 196K its working space is
+  1.5 GB against Vulkan's 0.7 GB, so the 196K layout does not fit.
+- The old ROCm number was right. Under ROCm the card is 97% busy at 2,600 MHz, so its clock never flipped.
+- ROCm already uses upstream's merged small steps (worth +30% write: 33.5 → 43.6) and recorded launches (+10%:
+  39.4 → 43.6). It has no detours to the processor.
+- Why it is slower at writing: each small launch costs roughly 6 µs on ROCm against 2 µs on Vulkan (estimate).
+  To match Vulkan it would need about three times fewer launches.
+- Earlier tables in this section that show ROCm close to Vulkan for writing compared it with the old, slower
+  Vulkan build and with the AMD clock flipping.
+
 ### 6.5a Goal: 196K context and 60 tokens per second (set by the owner 2026-11-28)
 
 <!-- GOAL-STATUS-START -->
@@ -719,8 +737,10 @@ What was found on the way (numbers in `bench/results.md`):
   card lacks) must be switched off by hand (`GGML_CUDA_INK2_GATE_PP=0 GGML_CUDA_INK2_MOE_F16=0
   GGML_CUDA_INK2_MOE_F16_Q=0 GGML_CUDA_INK2_MOE_FFN=0`). Nobody has reported running it on an RX 6000 card or on
   Linux. Upstream already merged a smaller set of the same merges (PR #33060, in our base). First step when we
-  pick this up: measure our stock ROCm build again with the clocks held (the old 43.6 was taken while the AMD
-  clock was flipping), then try the fork on the AMD card alone.
+  pick this up: measure our stock ROCm build again with the clocks held. **Done 2026-11-28 night: 1,086 read /
+  43.6 write against Vulkan's 940 / 74.3 (§6.5).** The fork reports about 1,215 launches per token; with this
+  card's slower memory that would be roughly 68–70 tok/s here (our estimate, not measured), so no clear gain
+  over the current Vulkan build for writing. Trying the fork on the AMD card alone is about half a day.
 - Upstream PR #33058 (split looped models by the layers that hold weights) is still open. It does not help this
   box: the best layout already has no full-attention layer on the NVIDIA card (see §6.5).
 - Driver side: no newer Mesa feature helps compute on this card; a software stand-in for cooperative matrix would be
