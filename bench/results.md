@@ -333,3 +333,62 @@ experts), layers 20–23 take 818 MiB each, `output.weight` 469 MiB (Q8_0, 2304 
 
 Boot service `ai-perf-mode.service`: installed and enabled; started by hand it exits with status 0 under SELinux
 enforcing, no denials logged. Not yet tested through a real restart.
+
+## 2026-11-28 evening, goal "196K context and 60 tokens per second"
+
+The owner set this goal after the steady-clock numbers. State when it was set: `-ts 6,43` at 196608 context writes at
+60.4 tok/s (60.6, 60.3, 60.4) and reads at 584 on the standard test, so the goal is touched with almost no margin.
+Work below is about a safe margin.
+
+### Five layers on the NVIDIA card at 196K (`-ts 5,44`)
+
+| Batch (`-ub`) | Read | Write | NVIDIA / AMD after load, MiB | Note |
+|---|---|---|---|---|
+| 512 | 133.2 | 49.5 | 3,086 / 15,888 + 756 overflow | does not fit, spills into system RAM |
+| 256 | 466.8 | 62.4 | 3,036 / 16,240 | fits with 128 MiB to spare: not safe |
+| 128 | 408.6 | 62.2 | 3,014 / 16,054 | fits with 314 MiB to spare |
+
+### Where the memory goes at 196K (start-up log with `-v`)
+
+| | `-ts 6,43`, `-ub 512` | `-ts 5,44`, `-ub 256` |
+|---|---|---|
+| NVIDIA: model | 3,452.66 | 2,876.95 |
+| NVIDIA: context memory (KV) | 408.00 + 19 | 13.28 |
+| NVIDIA: working space (compute buffer) | 1,432.57 | 48.65 |
+| AMD: model | 11,907.67 | 12,483.38 |
+| AMD: context memory (KV) | 2,856.00 + 108 | 3,264.00 + 93 |
+| AMD: working space (compute buffer) | 738.06 | 370.17 |
+
+The full-attention context memory is 408 MiB per slot at 196K (8 slots, q8_0). The working space is dominated by the
+attention mask, which is batch x context in size (and kept twice, once as 32-bit and once as 16-bit numbers): this
+is why a full-attention layer on the NVIDIA card costs it 1.4 GB of working space, and why halving the batch frees
+memory. Memory in use also grows by roughly 470 MiB while a 100K-token prompt is processed (15,349 → 15,825 MiB in the
+`-ts 5,44` 131K run), so "after load" numbers are not the peak.
+
+### Where a written token's time goes at 196K (`-ts 6,43`, `GGML_VK_PERF_LOGGER=1`, 100 tokens)
+
+The whole token takes 16.56 ms (60.4 tok/s): about 12.6 ms for the AMD card's 42 layer steps plus the output layer,
+about 3.96 ms for the NVIDIA card's 6 layer steps (0.66 ms per step against 0.30 on the AMD card).
+
+AMD part, per token (the logger itself slows the run to 57.4 tok/s; sum 13.0 ms, about 1,995 launches):
+
+| Group | ms per token | Launches |
+|---|---|---|
+| Expert matmuls (NVFP4 3.22, q5_K 0.23, q8_0 0.19) | 3.65 | 84 |
+| Attention and projection matmuls, q8_0 (3072x2304 1.34, 2304x3072 0.66, 1024 0.50, 384 0.12) | 2.63 | 252 |
+| Output layer (201,024 x 2304, q8_0) | 0.87 | 1 |
+| Flash attention (sliding window 512 / 768) | 0.52 | 42 |
+| Depth mix (two fused forms: 10.4 µs x 80 and 8.9 µs x 29) | 1.09 | 109 |
+| Loop controller (7.0 µs x 96) | 0.67 | 96 |
+| RMS norm with weight (4.7 µs x 139) | 0.65 | 139 |
+| Copies (`CONT`, 2.1 µs x 193) | 0.40 | 193 |
+| Short convolution (2.2 µs x 168) | 0.38 | 168 |
+| Small matmuls (f32 / bf16) | 0.90 | 336 |
+| Everything else (clip, mul, set rows, pad, sigmoid, sub, ...) | 1.27 | ~575 |
+
+The big matmuls already run near the card's memory speed (for example the output layer reads 463 MB in 874 µs,
+about 530 GB/s of 576). The time of a small launch grows with the number of memory reads one worker issues one after
+another: a plain multiply takes 1.8 µs, the weight norm with 9 loop rounds 4.7 µs, the depth mix with about 60 reads
+10.4 µs. Plan: rewrite the slow small steps so every worker handles four numbers at once and reads each input once.
+
+The NVIDIA side cuts each token into 3 pieces only, uses recorded launches (`USE_GRAPHS = 1`), and reports no fallback.
