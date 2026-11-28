@@ -534,3 +534,41 @@ two cache stores, bias-table pad, relative projection, its clip, bias-table matm
 attention, V rotation matmul, gate projection, sigmoid, multiply, output projection, short convolution.
 Candidates to merge next: bias table (pad + matmul + subtract, about 8.6 µs today), depth mix with its copy,
 sigmoid with multiply.
+
+## 2026-11-28 night, placing single layers on a chosen card (our patch 6, `LLAMA_LAYER_DEVICES`)
+
+Build `/ai/llama.cpp-fusion`, branch `test-loads4`, commit `40b12a5e3`. All at 196608 context, `-ub 512`, `perf-mode on`.
+The split (`-ts`) can only give each card one run of layers. `LLAMA_LAYER_DEVICES=first-last:device` moves single
+layers afterwards. Inkling's full-attention layers are 5, 11, 17 and 23; layers 6–17 run three times per token.
+
+Short prompt (standard test, 4 runs):
+
+| Layers on the NVIDIA card | How | Pieces per token | Read | Write | NVIDIA / AMD after load, MiB |
+|---|---|---|---|---|---|
+| 0–5 (old layout) | `-ts 6,43` | 3 | 595.1 | 65.1 | 5,408 / 15,642 |
+| 0–4 and 18 | `-ts 5,44` + `18:CUDA0` | 5 | 551.2 | 63.8 | 3,692 / 16,049 |
+| 0–4, 18 and 19 | `-ts 5,44` + `18-19:CUDA0` | 5 | 513.3 | 62.3 | 4,266 / 15,470 |
+| 0–3, 18 and 19 | `-ts 4,45` + `18-19:CUDA0` | 5 | 546.6 | 63.8 | 3,688 / 16,049 |
+| **18–22** | `-ts 0,49` + `18-22:CUDA0` | 4 | 589.8 | **65.0** | 3,836 / 15,899 |
+| 18–21 | `-ts 0,49` + `18-21:CUDA0` | 4 | 128.9 | 54.2 | 3,016 / 15,980 + 756 overflow: does not fit |
+| 0–4 and the output layer | `-ts 5,44` + `48:CUDA0` | 4 | 576.9 | 60.4 | 3,556 / 16,159 |
+
+Prompt of 103,065 tokens, 200 tokens written:
+
+| Layers on the NVIDIA card | Read | Write | NVIDIA / AMD after the run, MiB |
+|---|---|---|---|
+| 0–5 (old layout) | 322.4 | 45.7 | 5,422 / 15,713 |
+| 0–4 and 18 | 296.0 | 51.4 | 3,708 / 16,119 |
+| **18–22** | **335.9** | **52.6** | 3,850 / 15,977 |
+
+Best: **layers 18–22 on the NVIDIA card**. Same speed as the old layout on a short prompt, +15% writing and +4% reading
+with 100K tokens loaded, and 1.9 GB of the NVIDIA card left free. The reason: no full-attention layer runs on the slow
+card any more, and its working space no longer grows with the context (122 MiB instead of 1,433 MiB at 196K).
+Each extra hand-over between the cards costs about 7% of reading speed and 2% of writing speed, which is why one
+block (18–22) beats two blocks (0–4 and 18).
+
+In every layout about 495 MiB of driver-managed system memory is in use after a long prompt; it is the same for all
+of them and is not the AMD card overflowing.
+
+Not measured: this layout with the context almost full, at 262K context, and with the draft model on the NVIDIA
+card's free memory.

@@ -329,13 +329,108 @@ instead of uploading them (faster when host RAM reads beat PCIe uploads).
 > Raw numbers and the test scripts live in the project folder on the Mac (`bench/results.md`, `bench/bench.py`,
 > `bench/bench_chat.py`, `bench/start-test.sh`).
 
+### 6.0 Where we stopped (2026-11-28) and how to continue
+
+The Inkling 2 Mini tuning work was **parked** on the night of 2026-11-28. This section is the hand-over: read it
+first. The project folder on the Mac (git, private GitHub repository) has the same text in `GUIDE.md`, all numbers in
+`bench/results.md`, the llama.cpp changes in `patches/` and the test tools in `bench/`.
+
+**Best configuration found** (a test build; the daily server is not changed):
+
+```bash
+/ai/models/perf-mode status
+```
+
+```bash
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json
+```
+
+```bash
+LLAMA_LAYER_DEVICES=18-22:CUDA0 /ai/llama.cpp-fusion/build-cuda-vulkan/bin/llama-server \
+  -m /ai/models/Inkling-2-Mini-UD-Q4_K_M.gguf --device CUDA0,Vulkan0 -ts 0,49 -ngl all --split-mode layer \
+  -c 196608 -ctk q8_0 -ctv q8_0 -fa on --load-mode none -t 6 -tb 20 -b 512 -ub 512 --jinja --parallel 1
+```
+
+Add `--host`, `--port` and the API key as needed. What it does: layers 18–22 run on the NVIDIA card, everything else
+(including all four full-attention layers) on the AMD card.
+
+| | Read | Write | Memory |
+|---|---|---|---|
+| Short prompt (2,330 tokens) | 590 | **65** | NVIDIA 3.8 GB, AMD 15.9 GB |
+| 100,000 tokens already loaded | 336 | **52.6** | NVIDIA 3.9 GB, AMD 16.0 GB |
+| Original setup, for comparison | 65 | 14 | |
+
+**How we got from 14 to 65** (each step is described further down):
+
+1. Experts back on the card: upstream fix PR #29791 (14 → 41).
+2. Merged small steps on Vulkan: upstream PRs #33116 and #32957 plus our patches 1 and 2 (→ 67 on the AMD card alone).
+3. Full-performance mode, §6.4a: the AMD card's clock was flipping between a slow and a fast gear (48 ↔ 62 at 196K).
+4. Faster shaders for the depth mix and the norm, our patches 3 and 4 (60.4 → 64.3 at 196K); expert step setting,
+   patch 5 (→ 64.8).
+5. Layers placed by hand, our patch 6: no full-attention layer on the slow NVIDIA card (+15% writing at long context).
+
+**State of the machine when we stopped:**
+
+- Full-performance mode is on, and a boot service switches it on at every start (`ai-perf-mode.service`). The service
+  works when started by hand. **Not yet tested: a real restart of the computer.**
+- The test server (port 9941) is stopped. The daily server (`run-server`, port 9931) was not running; the owner
+  starts it by hand. It still uses the stock build and the old presets (Inkling there writes at ~14 tok/s).
+- `/ai/llama.cpp-fusion` is on branch `test-loads4`, commit `40b12a5e3`, nothing uncommitted: upstream `8e23278c7` +
+  four upstream pull requests + our six patches. `bin/llama-server` is built from it. `bin/llama-server.ref` is the
+  build from before our patches 3–6 (for comparisons). `scripts/make-llama-tree.sh` in the project rebuilds the
+  same tree from `patches/`.
+- Model files not yet tried: `/ai/models/Inkling-2-Mini-NVFP4.gguf` (native-format Inkling, for a quality
+  comparison) and `/ai/models/Qwen3.8-Flash-Next-UD-IQ3_XXS/` (see `docs/next-session-qwen3.8-flash-next.md` in the
+  project folder).
+
+**Rules for measuring** (learned the hard way):
+
+- `perf-mode status` must show the AMD level `manual`. Results from before the evening of 2026-11-28 were taken while
+  the clock was flipping; trust only their big steps.
+- Nothing else may be loaded on the cards. Use `bench/start-test.sh` and `bench/bench.py`; three or more runs.
+- A step that looks faster on its own (`bench/profile-steps.sh`) does not always make the whole token faster.
+  Always confirm with the whole-model test.
+- New shaders change rounding, and the written text then parts at near-ties. Judge with `bench/probe_tokens.py` +
+  `bench/compare_probes.py` on several prompts, and run `test-backend-ops` (list in `patches/README.md`).
+
+**What to do next, most useful first:**
+
+1. **Decide about daily use** (the owner's decision, asked but not answered): make the patched build and this layout
+   a preset. `LLAMA_LAYER_DEVICES` is an environment variable, and the router gives all presets the same
+   environment, so it either needs to become a command-line flag or Inkling needs its own start script. The owner
+   wants switchable presets: context size, draft model on or off.
+2. **Restart the computer once** and check `systemctl status ai-perf-mode` and `perf-mode status`.
+3. **Measure the best layout further:** context almost full (the old layout gave 200 read / 34.9 write with 189,865
+   tokens loaded); 262K context; the draft model on the 1.9 GB that is now free on the NVIDIA card.
+4. **More speed on Vulkan.** One written token on the AMD card alone is 13.5 ms: expert matmuls 4.2 ms (they reach
+   65–78% of the card's memory speed: the largest single target), 8-bit matmuls 3.0 ms (already near the limit),
+   output layer 0.9 ms, and about 2,300 small launches at about 2 µs each. Small steps are at their floor, so only
+   **merging** them helps. Candidates with their size: bias table (pad + matmul + subtract, 8.6 µs x 48), depth mix
+   with the copy that follows it (2.1 µs x 64), sigmoid with multiply (2 µs x 48), K and V short convolutions as
+   one launch (2.2 µs x 48). For prompt reading: an integer NVFP4 shader (experts are 40% of reading time).
+5. **ROCm** is not the way for writing here (43.6 against 74.3 on the AMD card alone, §6.5). The fork
+   `Makdok/llama.cpp-inkling2-amd` could be tried on the AMD card alone in about half a day; our estimate is no gain
+   over Vulkan (§6.8).
+6. **Quality:** compare the native-format Inkling file with the current one. A coding-quality test still has to be
+   chosen or written.
+7. **OpenCode settings** for long sessions: prompt cache (`-cms 2048`, `--cache-ram 16384`), a helper slot for
+   titles and summaries. Not started.
+8. **Qwen3.8-Flash-Next:** its own hand-over file, `docs/next-session-qwen3.8-flash-next.md`.
+
+**Tried and dropped** (so nobody repeats it): large work groups for the matrix shaders; more rows per group for the
+8-bit matrix shaders; `vec4` loop-controller shaders (step 10% faster, whole token unchanged); five layers on the
+NVIDIA card with the split alone at 196K (fits only with `-ub 256`, 128 MiB to spare); the output layer on the NVIDIA
+card (60.4); layers 18–21 only on the NVIDIA card (AMD card overflows); `power_dpm_force_performance_level = high`
+(does not hold the clock); processor governor (no effect); ROCm at 196K (out of memory).
+
 ### 6.1 Status at a glance (2026-11-28)
 
 | Item | State |
 |---|---|
 | Main server (`run-server`, port 9931, `models.ini`) | Still the original build and presets (Inkling there still writes at ~14 tok/s). One change on 2026-11-28: stable device names, see the note at the top. Backups: `*.bak-2026-11-28-device-names`. |
-| Inkling 2 Mini on a test build, both cards | **Works.** 196K context: read 595, write 64.3 (was 65 / 14). Best build: `/ai/llama.cpp-fusion`, branch `test-loads4` (four upstream pieces + our four patches); the build before patches 3 and 4 is kept as `bin/llama-server.ref`. |
-| Goal of 2026-11-28: 196K context and 60 tok/s | **Reached: 64.3 tok/s at 196K** on the standard test (§6.5a). |
+| Inkling 2 Mini on a test build, both cards | **Works.** 196K context: read 590, write 65 (was 65 / 14); with 100K tokens loaded 336 / 52.6. Best build: `/ai/llama.cpp-fusion`, branch `test-loads4` (four upstream pieces + our six patches), started with `LLAMA_LAYER_DEVICES=18-22:CUDA0` and `-ts 0,49` (§6.0). The build before patches 3–6 is kept as `bin/llama-server.ref`. |
+| Goal of 2026-11-28: 196K context and 60 tok/s | **Reached: 65 tok/s at 196K** on the standard test (§6.5a). |
+| Project state | **Parked 2026-11-28.** Hand-over in §6.0. |
 | Full-performance mode | **On at every start** since 2026-11-28 (`ai-perf-mode.service` runs `/ai/models/perf-mode on`). Stops the AMD card's clock flipping (48 vs 62 tok/s). See §6.4a. |
 | Inkling native-format file | Downloaded: `/ai/models/Inkling-2-Mini-NVFP4.gguf` (17.63 GB, checksum verified 2026-11-28). Not tested yet; kept to compare quality later. |
 | Goal | Custom software for this machine for maximum speed. Realistic target on the RX 6950 XT: ~90–115 write, ~1,800–2,200 read (analysis, not yet reached). |
@@ -359,6 +454,10 @@ instead of uploading them (faster when host RAM reads beat PCIe uploads).
 ### 6.3 Test copies of llama.cpp on this server
 
 All are separate from `/ai/llama.cpp`, which is untouched. They are git worktrees of the same repository.
+
+Since the evening of 2026-11-28 `/ai/llama.cpp-fusion` is on branch **`test-loads4`** (commit `40b12a5e3`): the
+contents listed below for `test-fusion`, plus our patches 3–6 (`vec4` depth mix, `vec4` RMS norm, expert step
+rows, `LLAMA_LAYER_DEVICES`). Branch `test-fusion` still exists at the state before them.
 
 | Path | Contents | Builds |
 |---|---|---|
@@ -607,15 +706,16 @@ What this changes:
 ### 6.5a Goal: 196K context and 60 tokens per second (set by the owner 2026-11-28)
 
 <!-- GOAL-STATUS-START -->
-**State (2026-11-28, late evening): reached with margin.** `-ts 6,43` at 196608 context writes at **64.3 tok/s**
-(64.5, 64.1, 64.4, 64.1) and reads at 595, with `perf-mode on` and the build of branch `test-loads4` in
-`/ai/llama.cpp-fusion` (our patches 3 and 4). Steps: 48 (morning) → 60.4 (AMD clock held) → 62.9 (faster
-depth-mix shader) → 64.3 (faster norm shader). With the context almost full (189,865 tokens loaded) the same
-layout reads at 200 tok/s on average and writes at 34.9 (measured before patches 3 and 4): speed always falls as
-the context fills, because every new token has to look at all earlier ones.
+**State when the project was parked (2026-11-28 night): reached with margin.** At 196608 context the standard
+test gives **65 tok/s** writing and 590 reading (`perf-mode on`, branch `test-loads4`, layers 18–22 on the
+NVIDIA card; the old layout `-ts 6,43` gives 595 / 65.1). Steps: 48 (morning) → 60.4 (AMD clock held) → 62.9
+(faster depth-mix shader) → 64.3 (faster norm shader) → 64.8 (expert step setting). Speed always falls as
+the context fills, because every new token has to look at all earlier ones: with 100K tokens loaded 52.6
+(old layout 45.7), and with 189,865 tokens loaded the old layout wrote at 34.9 (measured before patches 3–6;
+the new layout has not been measured that full).
 <!-- GOAL-STATUS-END -->
 
-The command for that state:
+The command for the old layout (the best one is in §6.0):
 
 ```bash
 /ai/llama.cpp-fusion/build-cuda-vulkan/bin/llama-server -m /ai/models/Inkling-2-Mini-UD-Q4_K_M.gguf \
@@ -779,20 +879,8 @@ What was found on the way (numbers in `bench/results.md`):
 
 ### 6.10 Next steps
 
-1. ~~Make the SHORT_CONV fusion fire in `llama.cpp-fusion`~~ **Done 2026-11-28:** 56.0 → 62.1 write on the AMD card (§6.5).
-2. In progress. Done so far: wider work groups for depth mix and loop controller (62.1 → 64.8 write); expert
-   selection via upstream PR #32957 (64.8 → 67.5). Next: write further fused steps for Vulkan (attention-prep chain:
-   norm + weight, relative-bias table, sink, KV rotation and store; grouped attention matmuls; residual adds),
-   each with a `test-backend-ops` case and an identical-output check (target 70–100 write).
-2a. High-context work. **Done 2026-11-28:** steady clocks (§6.4a), split check, clock lock, and the
-    comparison with and without the full-attention layer on the NVIDIA card (§6.5, last block). Still open:
-    shrink the AMD card's working buffers so more context fits with five or fewer layers on the NVIDIA card;
-    use the NVIDIA card's free memory in the `-ts 5,44` layout (about 2.6 GB, for example for the draft model);
-    patch the CUDA full-attention kernel only if a layout with layer 5 on the NVIDIA card is still wanted.
-2b. Repeat the important earlier comparisons with steady clocks (Vulkan against ROCm, draft model on/off,
-    each of our patches): the old results were measured while the clock was flipping.
-3. Write an integer-dot NVFP4 shader for prompt reading (target up to ~2x read).
-4. Test Qwen3.8-Flash-Next when the download completes (stock llama.cpp first; expected 15–25 write).
-5. Decide whether to test an existing ROCm engine on the AMD card as a rival to beat.
-6. When the owner decides to make it permanent: add switchable presets (context size, draft on/off, Vulkan or ROCm)
-   and a `run-server` mode for the new build; stop the AMD card sleeping.
+The current list is in **§6.0** ("What to do next"). The list that stood here during the work is finished or
+moved there: SHORT_CONV merge (done), wider work groups (done), expert selection merge (done), high-context
+work (done: clocks, split check, clock lock, layer placement), re-measure ROCm with steady clocks (done),
+integer NVFP4 shader (open, §6.0 item 4), Qwen3.8-Flash-Next (open, own hand-over file), ROCm engine (§6.0
+item 5), daily presets (§6.0 item 1).

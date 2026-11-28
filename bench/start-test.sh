@@ -6,7 +6,9 @@
 #   ssh root@SERVER 'bash -s -- <context> [extra llama-server flags...]' < bench/start-test.sh
 #   ssh root@SERVER 'bash -s -- stop' < bench/start-test.sh
 #
-# Environment overrides: BIN (server binary), MODEL (gguf file), SPLIT ("-ts" value), DEVICES.
+# Environment overrides: BIN (server binary), MODEL (gguf file), SPLIT ("-ts" value), DEVICES,
+# LOAD_MODE ("--load-mode" value, default none; use mmap for models bigger than memory).
+# Other variables given on the same line reach the server too, for example LLAMA_LAYER_DEVICES=18-22:CUDA0.
 
 DIR=/ai/llama.cpp-vkfix
 BIN=${BIN:-$DIR/build-cuda-vulkan/bin/llama-server}
@@ -17,6 +19,7 @@ MODEL=${MODEL:-/ai/models/Inkling-2-Mini-UD-Q4_K_M.gguf}
 export VK_DRIVER_FILES=${VK_DRIVER_FILES-/usr/share/vulkan/icd.d/radeon_icd.x86_64.json}
 DEVICES=${DEVICES:-CUDA0,Vulkan0}
 SPLIT=${SPLIT:-6,43}
+LOAD_MODE=${LOAD_MODE:-none}
 # the AMD card's status files, found by vendor id (card0/card1 also swap between boots)
 AMD_SYS=$(for c in /sys/class/drm/card?/device; do [ "$(cat "$c/vendor" 2>/dev/null)" = 0x1002 ] && echo "$c"; done | head -1)
 PORT=9941
@@ -48,7 +51,7 @@ CTX=$1; shift
 stop
 setsid nohup "$BIN" --host 127.0.0.1 --port $PORT -m "$MODEL" --alias test-model \
     --device "$DEVICES" -ts "$SPLIT" -ngl all --split-mode layer \
-    -c "$CTX" -ctk q8_0 -ctv q8_0 -fa on --load-mode none \
+    -c "$CTX" -ctk q8_0 -ctv q8_0 -fa on --load-mode "$LOAD_MODE" \
     -t 6 -tb 20 -b 512 -ub 512 --jinja --parallel 1 "$@" > $LOG 2>&1 < /dev/null &
 echo $! > $PIDF
 

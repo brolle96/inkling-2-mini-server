@@ -7,13 +7,23 @@ The end goal is custom software for this one machine. So far that means a patche
 
 ## Where things stand
 
-| | Read (tokens/sec) | Write (tokens/sec) |
-|---|---|---|
-| Original setup | 65 | 14 |
-| Patched llama.cpp, AMD card alone | 943 | 62 |
-| Patched llama.cpp, both cards (more context) | 578–766 | 46–60 |
+Parked on 2026-11-28. To continue, read [GUIDE.md](GUIDE.md) section 6.0 ("Where we stopped and how to continue").
+For the next model, Qwen3.8-Flash-Next, read [docs/next-session-qwen3.8-flash-next.md](docs/next-session-qwen3.8-flash-next.md).
 
-The full story, all measurements and the next steps are in [GUIDE.md](GUIDE.md), section 6.
+Inkling 2 Mini, tokens per second:
+
+| | Read | Write |
+|---|---|---|
+| Original setup (262K context) | 65 | 14 |
+| Patched llama.cpp, AMD card alone, small context | 940 | 74 |
+| Patched llama.cpp, both cards, 196K context | 590 | 65 |
+| Same, with 100,000 tokens already loaded | 336 | 53 |
+
+What made the difference, in order: experts back on the card (one upstream fix), merged small steps on Vulkan,
+the AMD card's clock held steady (it was flipping between a slow and a fast gear), faster shaders for two small
+steps, and keeping the full-attention layers off the slow NVIDIA card.
+
+The patched build is a test build. The server's daily setup still runs the stock build.
 
 ## What is in here
 
@@ -22,8 +32,9 @@ The full story, all measurements and the next steps are in [GUIDE.md](GUIDE.md),
 | [GUIDE.md](GUIDE.md) | The server's setup guide and the running work log. Edited on the server at `/ai/GUIDE.md`, mirrored here. |
 | [bench/](bench/) | Speed and correctness tests, and every result so far ([bench/results.md](bench/results.md)). |
 | [patches/](patches/) | The changes to llama.cpp, as patch files on top of one upstream commit. See [patches/README.md](patches/README.md). |
-| [server/](server/) | Copies of the server's own config files (`models.ini`, `run-server`, `build-all.sh`). No keys. |
+| [server/](server/) | Copies of the server's own config files (`models.ini`, `run-server`, `build-all.sh`), and the full-performance mode (`perf-mode.sh`, `ai-perf-mode.service`). No keys. |
 | [scripts/](scripts/) | Helpers that talk to the server over SSH. |
+| [docs/](docs/) | Hand-over notes for follow-up work. |
 
 ## Using the scripts
 
