@@ -431,3 +431,36 @@ Output checksum identical (`d0670fbcb6`). Self-checks: `test-backend-ops -o DEPT
 `-ts 6,43`, 196608 context, prompt of 189,865 tokens, 200 tokens written: read 200.6 tok/s on average (952 s in
 total), write 34.9 tok/s with all of it loaded. Memory afterwards: NVIDIA 5,422 MiB, AMD 15,713 MiB plus 834 MiB of
 driver-managed system memory. The standard test right after it: 555 / 60.9. So 196K works when full.
+
+## 2026-11-28 evening, faster RMS-norm shader (our patch 4)
+
+Tree `/ai/llama.cpp-fusion`, branch `test-loads4`, commit `0789d7408`.
+
+Per launch in the real model (`-ts 6,43`, 196608, `GGML_VK_PERF_LOGGER=1`): `RMS_NORM_MUL` (2304 elements, 139 per
+token) 4.67 → 1.85 µs; `RMS_NORM` (2304) 3.29 → 1.99 µs. Sum of all AMD launches per token 13.02 → 12.15 ms.
+
+Whole model, `-ts 6,43`, 196608 context, standard test, 4 runs each, same binary with the switch:
+
+| Norm shader (new depth mix in both) | Read | Write |
+|---|---|---|
+| old (`GGML_VK_NO_RMS_NORM4=1`) | 592.8 | 62.9 |
+| new | 595.2 | **64.3** (64.5, 64.1, 64.4, 64.1) |
+
+Self-checks: `test-backend-ops -o RMS_NORM,RMS_NORM_MUL,ADD_RMS_NORM_MUL,RMS_NORM_MUL_ADD,RMS_NORM_MUL_ROPE` 774/774
+with the new shader and 774/774 with the old one (28 `RMS_NORM_MUL` cases added).
+
+Output check. The new norm adds up the squares in another order, so the last bits differ, and the written text
+parts from the old one at a near-tie. `bench/probe_tokens.py` + `bench/compare_probes.py`, three prompts:
+
+| Prompt | Compared | Same tokens up to | Probability difference where identical: median / 95% / max | At the split |
+|---|---|---|---|---|
+| 40 functions | reference vs new depth mix | all 256 | 0.00006 / 0.014 / 0.141 | no split |
+| 40 functions | new depth mix vs + new norm | 15 | 0.00016 / 0.053 / 0.053 | ' total' 0.531 vs ' return' 0.457 → 0.484 vs 0.504 |
+| 12 functions | reference vs new depth mix | 63 | 0.00095 / 0.044 / 0.071 | ' for' 0.460 vs '.' 0.381 → 0.371 vs 0.457 |
+| 12 functions | new depth mix vs + new norm | 63 | 0.00073 / 0.045 / 0.074 | '.' 0.457 vs ' for' 0.371 → 0.404 vs 0.424 |
+| 25 functions | reference vs new depth mix | all 200 | 0.00005 / 0.013 / 0.044 | no split |
+| 25 functions | new depth mix vs + new norm | 15 | 0.00020 / 0.047 / 0.047 | ' total' 0.540 vs ' return' 0.449 → 0.464 vs 0.526 |
+
+Both changes move near-ties by the same few points (the depth-mix change only reorders additions and moves one by
+up to 0.14), and the typical difference is around 0.0001 to 0.001. Rounding noise, most likely made visible by the
+8-bit context memory, where a change in the last bit of a value can move a stored number by a whole step.

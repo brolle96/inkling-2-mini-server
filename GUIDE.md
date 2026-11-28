@@ -334,7 +334,8 @@ instead of uploading them (faster when host RAM reads beat PCIe uploads).
 | Item | State |
 |---|---|
 | Main server (`run-server`, port 9931, `models.ini`) | Still the original build and presets (Inkling there still writes at ~14 tok/s). One change on 2026-11-28: stable device names, see the note at the top. Backups: `*.bak-2026-11-28-device-names`. |
-| Inkling 2 Mini on a test build, both cards | **Works.** With steady clocks: read 585–939, write 60–70 depending on layout (was 65 / 14); with 103K tokens in context 375 / 50.5. Best so far: `llama.cpp-fusion` (four upstream pieces + our two patches). |
+| Inkling 2 Mini on a test build, both cards | **Works.** 196K context: read 595, write 64.3 (was 65 / 14). Best build: `/ai/llama.cpp-fusion`, branch `test-loads4` (four upstream pieces + our four patches); the build before patches 3 and 4 is kept as `bin/llama-server.ref`. |
+| Goal of 2026-11-28: 196K context and 60 tok/s | **Reached: 64.3 tok/s at 196K** on the standard test (§6.5a). |
 | Full-performance mode | **On at every start** since 2026-11-28 (`ai-perf-mode.service` runs `/ai/models/perf-mode on`). Stops the AMD card's clock flipping (48 vs 62 tok/s). See §6.4a. |
 | Inkling native-format file | Downloaded: `/ai/models/Inkling-2-Mini-NVFP4.gguf` (17.63 GB, checksum verified 2026-11-28). Not tested yet; kept to compare quality later. |
 | Goal | Custom software for this machine for maximum speed. Realistic target on the RX 6950 XT: ~90–115 write, ~1,800–2,200 read (analysis, not yet reached). |
@@ -588,8 +589,12 @@ What this changes:
 ### 6.5a Goal: 196K context and 60 tokens per second (set by the owner 2026-11-28)
 
 <!-- GOAL-STATUS-START -->
-**State:** reached on the standard test, with almost no margin: `-ts 6,43` at 196608 context writes at 60.4 tok/s
-(60.6, 60.3, 60.4) and reads at 584, with `perf-mode on`. Work in progress to get a safe margin.
+**State (2026-11-28, late evening): reached with margin.** `-ts 6,43` at 196608 context writes at **64.3 tok/s**
+(64.5, 64.1, 64.4, 64.1) and reads at 595, with `perf-mode on` and the build of branch `test-loads4` in
+`/ai/llama.cpp-fusion` (our patches 3 and 4). Steps: 48 (morning) → 60.4 (AMD clock held) → 62.9 (faster
+depth-mix shader) → 64.3 (faster norm shader). With the context almost full (189,865 tokens loaded) the same
+layout reads at 200 tok/s on average and writes at 34.9 (measured before patches 3 and 4): speed always falls as
+the context fills, because every new token has to look at all earlier ones.
 <!-- GOAL-STATUS-END -->
 
 The command for that state:
@@ -613,9 +618,14 @@ What was found on the way (numbers in `bench/results.md`):
 - **AMD side, per token:** big matmuls 7.7 ms (already near the card's memory speed), about 2,000 small launches
   5.3 ms. The slowest small steps are the depth mix (1.09 ms, 10 µs per launch), the loop controller (0.67 ms)
   and the weight norm (0.65 ms). A small launch gets slower with every memory read a worker issues in a row.
-- **Plan:** rewrite those shaders so each worker handles four numbers at once and reads every input once
-  (expected about 1 ms per token, 60 → 64 tok/s at 196K); a per-layer device map so that only layers without full
-  attention sit on the NVIDIA card (better speed when the context is full, and room for 262K).
+- **Done:** two shaders rewritten so that one memory read brings four numbers and a group of 1,024 workers covers
+  a row in one round: depth mix 10.1 → 4.5 µs per launch (patch 3), norm with weight 4.7 → 1.9 µs (patch 4).
+  What was learned: the time of a small launch follows the number of reads one worker makes in a row; the driver
+  does not merge four neighbouring single reads; keeping many loaded values in a local array is slow.
+- **196K filled almost completely works** (189,865 tokens): no failure, NVIDIA 5,422 MiB and AMD 15,713 MiB in use.
+- **Still open:** the loop controller (0.67 ms per token) with the same recipe; a per-layer device map so that
+  only layers without full attention sit on the NVIDIA card (better speed when the context is full, room for
+  262K); ROCm for writing (see the note on the ROCm research in §6.8).
 
 ### 6.6 Draft model (speculative decoding)
 
@@ -702,6 +712,15 @@ What was found on the way (numbers in `bench/results.md`):
   memory; a tool that counts which experts are used most.
 - Checked here after the TokenWing report: our Inkling file has **no built-in draft head** (no MTP tensors among
   its tensor names), so the separate DSpark file stays the only draft option.
+- ROCm for writing (web research 2026-11-28, not tested here):* the fork `Makdok/llama.cpp-inkling2-amd` merges
+  Inkling's small steps in the CUDA/ROCm code and reports 53 → 89.5 tok/s on an RX 7900 XTX. Its write-path merges
+  are plain code that should also run on this card generation, but they are switched on only for newer AMD
+  cards; `GGML_CUDA_INK2_ANY_AMD=1` opens them, and then its parts for prompt reading (which need hardware this
+  card lacks) must be switched off by hand (`GGML_CUDA_INK2_GATE_PP=0 GGML_CUDA_INK2_MOE_F16=0
+  GGML_CUDA_INK2_MOE_F16_Q=0 GGML_CUDA_INK2_MOE_FFN=0`). Nobody has reported running it on an RX 6000 card or on
+  Linux. Upstream already merged a smaller set of the same merges (PR #33060, in our base). First step when we
+  pick this up: measure our stock ROCm build again with the clocks held (the old 43.6 was taken while the AMD
+  clock was flipping), then try the fork on the AMD card alone.
 - Upstream PR #33058 (split looped models by the layers that hold weights) is still open. It does not help this
   box: the best layout already has no full-attention layer on the NVIDIA card (see §6.5).
 - Driver side: no newer Mesa feature helps compute on this card; a software stand-in for cooperative matrix would be

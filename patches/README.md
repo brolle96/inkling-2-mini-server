@@ -16,6 +16,7 @@ The patched llama.cpp used on the server is: one upstream commit, plus the patch
 | 5 | `0001-vulkan-fuse-short-conv-with-in-place-state.patch` | **Ours.** Lets the short-conv merge run when the model reads its recurrent state in place, and adds tests for that case. | this project |
 | 6 | `0002-vulkan-wider-workgroups-for-depth-mix-and-loop-ctrl.patch` | **Ours.** Runs the depth-mix and first loop-controller kernels with 1,024 workers per group instead of 256, so each worker waits on memory fewer times. | this project |
 | 7 | `0003-vulkan-vec4-loads-for-depth-mix.patch` | **Ours.** A second depth-mix shader that reads four numbers with one memory read. Per launch 10.1 → 4.5 µs; at 196K context 61.3 → 62.9 tok/s, same output. Adds three test cases. Off switch: `GGML_VK_INKLING2_NO_MIX4=1`. | this project |
+| 8 | `0004-vulkan-vec4-loads-for-rms-norm.patch` | **Ours.** A second RMS-norm shader for long rows that reads four numbers with one memory read. Per launch 4.7 → 1.9 µs; at 196K context 62.9 → 64.3 tok/s. Adds 28 test cases. Off switch: `GGML_VK_NO_RMS_NORM4=1`. | this project |
 
 The files under `upstream/` are other people's work from llama.cpp, which is MIT licensed. They are kept here so the
 tree can be rebuilt even if those pull requests change. When upstream merges one of them, drop it and move `BASE`
@@ -31,7 +32,7 @@ Then build on the server, in that folder, the same way as the other trees (see G
 
 ## Checking a change
 
-1. `test-backend-ops test -b Vulkan0 -o SHORT_CONV,DEPTH_MIX,LOOP_CTRL,L2_CLIP,SITU,TOPK_MOE,MUL_MAT_ID` must report no failures.
+1. `test-backend-ops test -b Vulkan0 -o SHORT_CONV,DEPTH_MIX,LOOP_CTRL,L2_CLIP,SITU,TOPK_MOE,MUL_MAT_ID,RMS_NORM,RMS_NORM_MUL` must report no failures.
 2. With `GGML_VK_PERF_LOGGER=1`, the merged step's name must appear in the timings. A passing test does not prove the
    merge is used in the real model.
 3. `bench/probe_tokens.py` on the old and the new build, then `bench/compare_probes.py`. A new merge should differ from
