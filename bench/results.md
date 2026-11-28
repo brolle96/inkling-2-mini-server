@@ -233,3 +233,73 @@ The server was powered off and started again. Afterwards the two Vulkan devices 
 From here on `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json` is set by `run-server` and by `bench/start-test.sh`, so the AMD card is always `Vulkan0` and the NVIDIA card is only `CUDA0`.
 
 Check of the main server's config after the fix (main build `/ai/llama.cpp`, the `Qwen-35b` preset's settings, `--device Vulkan0,CUDA0`, context 196608): loads 15,270 MiB on the AMD card and 4,584 MiB on the NVIDIA card; read 637, write 58.5.
+
+## 2026-11-28 evening, NVIDIA side: layer placement, split check, clocks
+
+All on `/ai/llama.cpp-fusion` (all six patches), `--device CUDA0,Vulkan0`.
+
+### Full-attention layer 5 off the NVIDIA card (first measurement, clocks not yet held steady)
+
+Context 131072, prompt of 103,065 tokens, 200 tokens written.
+
+| Layout | Read | Write | NVIDIA memory | AMD memory after the run |
+|---|---|---|---|---|
+| `-ts 6,43` (layer 5 on NVIDIA) | 335.1 | 35.8 | 4,822 MiB | not recorded |
+| `-ts 5,44` (layer 5 on AMD) | 366.8 | 48.7 | 3,084 MiB | 15,825 of 16,368 MiB |
+
+Short prompt with `-ts 5,44` at 131K: 613.5 / 53.0. Caution: these two long runs were made before the AMD clock
+problem below was found, so part of the difference can be chance. Re-measured further down.
+
+### Split check (does work bounce to the processor?)
+
+`GGML_SCHED_DEBUG=1` with `-v`, `-ts 5,44`: every token's work is cut into exactly 3 pieces: CPU (0 inputs, the
+token lookup), CUDA0 (7 inputs), Vulkan0 (15 inputs). No detours inside the NVIDIA card's layers.
+
+### Write speed flipped at random: the AMD card's clock
+
+Same server, same prompt, same settings (`-ts 5,44`, 131072, NVIDIA clock locked at 1785 MHz), 12 runs in a row,
+sampled while writing:
+
+| Runs | Write | Processor core of main thread | AMD core clock | AMD power |
+|---|---|---|---|---|
+| 1, 2, 6, 8, 10 | 47.8–49.8 | 3.3–3.5 GHz | 1,363–1,446 MHz | 120–124 W |
+| 3, 4, 9, 12 | 54.9–56.8 | 4.5–4.9 GHz | 1,713–1,797 MHz | 136–161 W |
+| 5, 7, 11 | 60.7–61.0 | 5.1 GHz | 2,147–2,195 MHz | 213–216 W |
+
+What it is not:
+
+- Not the kind of processor core: pinned to the fast cores (0–11) it still flips (60.5 / 51.9 / 60.5 / 50.7 / 55.9 / 47.7).
+- Not processor frequency: with the governor on `performance` (5.3 GHz fixed) it still flips (49.3–60.6), following
+  the AMD clock only. The processor frequency was following the AMD card, not causing it.
+- Not memory pressure: at 32768 context with 2.8 GB free on the AMD card it flips too (57.4–60.7, then 49.6, 50.1).
+- `power_dpm_force_performance_level = high` does not hold the clock (48.1–60.1 with it set).
+
+One 2,400-token generation with `high` set: 1,350–1,600 MHz and 50–55 tok/s for the first 12 s, then a jump to
+~2,150 MHz and 61 tok/s, then a slow decline to ~1,900–2,000 MHz.
+
+What holds it: `power_dpm_force_performance_level = manual` and the top step written to `pp_dpm_sclk`
+(`echo 2`), with the card kept awake (`power/control = on`). 14 runs in a row: 61.4–62.0 tok/s, AMD clock reading
+2,097–2,236 MHz, 228–231 W. The `COMPUTE` power profile on top changes nothing (61.7 with the default profile).
+
+### NVIDIA clock, with the AMD card held steady (6 runs each, `-ts 5,44`, 32768)
+
+| NVIDIA clock | Write (avg, min–max) |
+|---|---|
+| free (drops to 1,530 MHz while writing) | 60.8 (60.5–61.1) |
+| locked 1650 | 60.9 (60.7–61.1) |
+| locked 1785 | 61.4 (61.2–61.8) |
+| locked 1920 | 62.3 (62.0–62.4) |
+| `-lgc 2100,2100` (the card delivers ~1,890–1,920) | 62.2 (61.9–62.4) |
+| range 1785–2100 | 61.8 (61.5–62.0) |
+
+The lock is worth about 2.5%. An earlier reading of "+16% from the clock lock" was the AMD card's mode, not the lock.
+
+### Processor governor, with both cards held steady
+
+`powersave` + `balance_performance`: 62.0 (61.8–62.1). `performance`: 61.9 (61.8–62.4). No difference.
+
+### Consequence for everything above this section
+
+Every result above was measured with the AMD card on `auto`, so each one may come from the slow, the middle or the
+fast mode. Comparisons of a few percent between builds or layouts are not reliable; the big steps (14 → 41 → 67)
+are. From here on `server/perf-mode.sh on` (installed as `/ai/models/perf-mode`) is switched on before measuring.

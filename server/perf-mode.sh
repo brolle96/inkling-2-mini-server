@@ -1,0 +1,58 @@
+#!/bin/bash
+# Full-performance mode for the AI server: no power saving on the two cards or the processor.
+# The settings last until the next restart of the computer.
+#
+#   perf-mode on       hold everything at full speed
+#   perf-mode off      back to the normal power-saving behaviour
+#   perf-mode status   show the current state
+#
+# Why (measured 2026-11-28, numbers in bench/results.md):
+#   AMD card clock   Left on "auto" the card picks either about 1,380 MHz or about 2,200 MHz for the very
+#                    same work, at random, and Inkling writes at 48 or at 62 tok/s. The level "high" does NOT
+#                    hold it. "manual" plus the top clock step does: 14 of 14 runs at 61.4-62.0 tok/s.
+#   AMD card sleep   On "auto" the card switches off after 5 s without work and has to wake up for the next
+#                    request. Kept awake here (also needed so the clock setting is not lost).
+#   NVIDIA clock     Locking it high gives about +2.5% writing speed.
+#   Processor        No measurable gain once the AMD card is steady; set anyway.
+
+AMD=$(for c in /sys/class/drm/card?/device; do [ "$(cat "$c/vendor" 2>/dev/null)" = 0x1002 ] && echo "$c"; done | head -1)
+NV_CLOCK=${NV_CLOCK:-2100,2100}   # the GTX 1660 SUPER then runs at about 1,900 MHz, its highest stock step
+
+status() {
+    echo "processor : $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)"
+    echo "AMD card  : sleep when idle = $(cat "$AMD/power/control") (on = never sleeps) | level = $(cat "$AMD/power_dpm_force_performance_level" 2>/dev/null || echo 'asleep, cannot read')"
+    echo "            clock steps: $(tr '\n' ' ' < "$AMD/pp_dpm_sclk" 2>/dev/null)"
+    echo "NVIDIA    : clock now $(nvidia-smi --query-gpu=clocks.gr --format=csv,noheader) | keep driver loaded = $(nvidia-smi --query-gpu=persistence_mode --format=csv,noheader)"
+}
+
+case "$1" in
+on)
+    for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > "$g"; done
+    echo on > "$AMD/power/control"
+    # the card may be asleep: wait until its settings can be read again
+    for _ in $(seq 1 40); do cat "$AMD/power_dpm_force_performance_level" > /dev/null 2>&1 && break; sleep 0.5; done
+    echo manual > "$AMD/power_dpm_force_performance_level"
+    TOP=$(tail -1 "$AMD/pp_dpm_sclk" | cut -d: -f1)
+    echo "$TOP" > "$AMD/pp_dpm_sclk"
+    nvidia-smi -pm 1 > /dev/null
+    nvidia-smi -lgc "$NV_CLOCK" > /dev/null
+    echo "full-performance mode is ON (until the next restart)"
+    status
+    ;;
+off)
+    nvidia-smi -rgc > /dev/null
+    nvidia-smi -pm 0 > /dev/null
+    echo auto > "$AMD/power_dpm_force_performance_level" 2>/dev/null
+    echo auto > "$AMD/power/control"
+    for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo powersave > "$g"; done
+    for g in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do echo balance_performance > "$g" 2>/dev/null; done
+    echo "full-performance mode is OFF (normal power saving)"
+    ;;
+status)
+    status
+    ;;
+*)
+    echo "usage: perf-mode on | off | status"
+    exit 1
+    ;;
+esac
