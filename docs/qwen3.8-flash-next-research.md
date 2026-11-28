@@ -207,6 +207,56 @@ Sources: docs.harborframework.com (quick start, run-a-job), vercel.com/docs/ai-g
 aider.chat/docs/leaderboards, hal.cs.princeton.edu/swebench_verified_mini, mini-swe-agent.com,
 arxiv.org/html/2602.07150v2 (run-to-run variation).
 
+### 2.5 Chat template, tool calling and thinking
+
+Settings to start with on the server (source in brackets):
+
+- `--jinja`: needed for tool calls. (llama.cpp issue 30078)
+- Sampling for thinking mode: `--temp 1.0 --top-k 20 --top-p 0.95 --min-p 0 --presence-penalty 0`. (Qwen and
+  Unsloth model cards) The presence penalty can be raised, up to 2, against loops.
+- `--chat-template-kwargs '{"reasoning_effort":"medium"}'`. (Unsloth docs) In the template the default is the
+  highest level, which tells the model to think carefully; "medium" adds no extra text. Qwen warns that lower
+  effort can cause more failures and retries in agent work.
+- `--reasoning-format deepseek`: the thinking goes into its own field. (llama.cpp server docs)
+- `--reasoning-budget 8192` with `--reasoning-budget-message "Let me provide my answer now."` (one user's setup).
+  Caution: Unsloth saw early stops only when thinking was cut short, so keep the budget generous.
+- Keep earlier thinking in the conversation (`--reasoning-preserve`, on by default). Qwen recommends it for agents.
+
+All of these flags exist in our build (checked in its help text), and so do `--ple` / `--shard` (give extra model
+files by hand) and `--spec-type draft-mtp`.
+
+Settings to start with in OpenCode v2 (from its docs):
+
+- `settings.chunkTimeout`: the default is 15 minutes between pieces of an answer; `false` switches it off. Long
+  silent thinking at 10 to 20 tok/s can hit it.
+- `limit.context` below the server's context, and `limit.output` around 32768.
+- `compatibility.reasoningField: "reasoning_content"`, so OpenCode sends the earlier thinking back.
+- `compaction.auto: true`.
+
+How tool calls are parsed: llama.cpp has no named handler for this model's format. Its automatic parser reads the
+template and handles the tagged form. The one upstream report of broken tool calls (issue 30078) was caused by the
+reporter's own patch.
+
+Warning signs for our exact file:
+
+- Unsloth discussion 118 (27 November): UD-IQ3_XXS repeats one word until it hits the limit. No fix given.
+- One guide saw wrong tool arguments and invented tool names with IQ3_XXS and calls files below 4 bits unreliable
+  for agents (on the Strata engine, see section 2.1).
+- The template gives an error if a system message is not first. A mid-conversation system message (as Claude Code
+  sends) breaks it (discussion 92). Not known whether OpenCode does this.
+- Unsloth re-uploaded the files on 5 October and 4 November ("Better UD 3.1 quants"). Our download is from
+  28 November and matches the published checksums, so it is the current version.
+
+Context: the publisher's limit is 262,144. One user ran an 8-bit cache at 131K without tool problems. No official
+minimum for agent use was found. A tutorial used a 131K server context with OpenCode limited to 65,536.
+
+Not found: any report of this model in OpenCode; how the `--reasoning-effort` flag (instead of the template
+setting) behaves with this template (values such as "high" may give an error).
+
+Sources: huggingface.co/Qwen/Qwen3.8-Flash-Next (and its chat_template.jinja), unsloth.ai/docs/models/qwen3.8-next,
+huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF (discussions 92, 96, 106, 118), opencode.ai/docs (providers, models,
+config), github.com/ggml-org/llama.cpp issues 30078 and 27107, pull 18994, docs/autoparser.md.
+
 ### 2.6 Other engines
 
 Short answer: **tandem.cpp is the one rival worth testing**, after stock llama.cpp with its own expert cache.
