@@ -778,3 +778,49 @@ own accounting for the last run (`--moe-stream-timing 1`); they overlap.
 - The answers are the same code as with the 3-bit file on this test prompt.
 
 Not done: plain llama.cpp with the 4-bit file, longer context, long prompts, the 8-bit lookup table.
+
+## 2026-11-28 21:45 to 22:15, ROCm merged steps: what one written token launches, and a first patch
+
+4-bit file in TokenWing, AMD card alone, card memory as a pool only (`--moe-stream-gpu-layers 0`), look-ahead 1,
+8K context, 12 threads. Best speed in this setup: 24.9 to 25.2 tok/s.
+
+Step list of one written token (`GGML_SCHED_DEBUG=2`): 5,927 graph nodes, 5,684 of them on the card (the card code
+merges some of these when it runs them), 243 on the processor, 50 hand-overs each way. By kind: add 1,228, matrix
+products 1,022, multiply 561, scale 506, RMS norm 303, sigmoid 277, copy-to-contiguous 225, SiLU 181, row lookups 160.
+
+Findings:
+
+- TokenWing already merges most of the hyper-connection chain for a layer's own two mixes: norm with its gain,
+  scale with SiLU, the gated mean (`DSV4_HC_PRE`), and scale + sigmoid + scale + combine (`DSV4_HC_POST`).
+- Its expert prediction builds one more hyper-connection mix per layer, and there it used the plain steps (about
+  11 launches where the merged ops need 2), because the merged ops register themselves and the prediction's
+  tensors may go unused.
+- Look-ahead 1 and 0 give the same speed and the same card time on the 4-bit file (25.0 tok/s, 29.0 ms).
+
+Patch `patches/tokenwing/0001-qwen4exp-fused-hc-ops-in-the-guess-path.patch` (base in `patches/tokenwing/BASE`):
+the prediction path uses the merged ops without registering them. Switched on with `MOE_STREAM_GUESS_HC_FUSED=1`,
+off by default. Alternating runs:
+
+| Merged steps in the prediction path | Write (runs 2 to 4) | Card busy per token |
+|---|---|---|
+| off | 24.0 / 24.8 / 24.7 | 29.0 ms |
+| on | 24.8 / 25.1 / 25.2 | 28.1 ms |
+| off | 24.7 / 24.9 / 25.0 | 29.0 ms |
+| on | 24.8 / 25.2 / 25.2 | 28.0 ms |
+
+The answer text is the same with it on and off. Gain: 1.0 ms of card time per token, about 1% in speed.
+
+What this teaches: the patch removes about 350 launches and saves 1.0 ms, so a small launch costs about 3 µs on
+ROCm in a normal run (recorded launches on). The profiler's 7 µs was inflated by its own events. Merging small
+steps therefore pays little here. The card's 28 ms per token is mostly matrix-vector products: about 1,000 per
+token at 10 to 60 µs each.
+
+Prediction settings tried on the 4-bit file (with the patch on):
+
+| Setting | Write | Card busy | Total per token |
+|---|---|---|---|
+| Default of the profile (prediction through the shared expert) | 25.2 | 28.0 ms | 38.1 ms |
+| Prediction from the layer's own input (`--moe-stream-pred-shared 0 --moe-stream-hc-share 0`) | 24.0 | 26.2 ms | 40.2 ms |
+| No plan and no early work on the card (`--moe-stream-plan 0 --moe-stream-needed-early 0` and what depends on them) | 18.6 | 25.2 ms | 52.0 ms |
+
+Less prediction means less work for the card but a slower token: the card and the processor then overlap less.
