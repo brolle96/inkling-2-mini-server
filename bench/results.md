@@ -846,3 +846,86 @@ It loads and gives the same kind of answer, but its log lists what is missing on
 
 So TokenWing's speed comes from card features that exist only for CUDA and ROCm. For this engine ROCm is the
 right path; Vulkan's cheaper small steps do not make up for it.
+
+## 2026-11-28 22:10 to 23:20, 4-bit Qwen3.8-Flash-Next in TokenWing: 196K context, both cards, real prompts, custom card code
+
+Model name on the server: `...UD-Q4_K_XL-ple8.tokenwing-00001-of-00002.gguf` = the 4-bit file with the **8-bit lookup
+table** as part 2 (a stamped copy of the downloaded table; the answer text is the same as with the 4-bit table).
+
+### Short repeated prompt (272 tokens), 256 tokens written
+
+| Setup | Context | Write, tok/s | Card busy | Processor | Picks served by memory / card / disk |
+|---|---|---|---|---|---|
+| AMD alone, pool only | 8K | 24.9 to 25.3 | 27.4 to 28.0 ms | 15.0 ms | 35% / 63% / 1.2% |
+| Both cards, the 1660 holds experts of layers 5, 6, 7 (4.7 GB) | 8K | **25.8 to 26.0** | 28.2 ms | 13.2 ms | 33% / 66% / 0.6% |
+| AMD alone, pool only | 196K | 22.0 to 22.3 | 27.2 ms | 18.5 ms | 43% / 55% / 2.2% |
+| Both cards, the 1660 runs whole layer 47 (auto) | 196K | 21.8 | 28.0 ms | 18.7 ms | 44% / 54% / 2.3% |
+| Both cards, the 1660 holds experts of layers 5, 6 (3.7 GB) | 196K | **22.9 to 23.1** | 27.9 ms | 17.5 ms | 43% / 55% / 1.5% |
+
+At 196K the context cache takes about 2.7 GiB of the AMD card, so its pool shrinks from 66 to 43 experts per layer.
+
+### This benchmark flatters
+
+The card pool follows the text, and the benchmark repeats the same text, so the pool ends up holding exactly the
+experts this text needs. With other text it does not:
+
+| Test (196K context, both cards) | Write, tok/s | Processor | Picks served by memory / card / disk |
+|---|---|---|---|
+| Code prompt of 2,400 tokens, 256 tokens written | 17.8 | 27.0 ms | 66% / 28% / 5.9% |
+| Same, 1,024 tokens written | 19.2 to 19.7 | 23.2 ms | 58% / 40% / 2.0% |
+| Chat tasks (code, edit, explain), 300 tokens each | 16.3 to 18.3 | | |
+| Through the daily port: tool call 44 tokens / coding answer 421 tokens | 15.3 / 17.6 | | |
+
+So in real use the 4-bit file writes at about 17 to 20 tok/s. Reading a 2,400-token prompt: about 190 to 200 tok/s.
+
+Settings that did not fix the drop after a prompt (all 15.6 to 18.5 tok/s): pool not lent to the prompt, stronger
+refill at the end of a prompt, faster pool follow, a pool started from a ranked list of the most-used experts
+(`make-vram-list.py` next to the model, built from TokenWing's saved usage tables), a fixed pool from that list.
+From the usage tables (11 million picks): the top 43 experts per layer cover 44% of the picks, the top 66 55%,
+the top 100 66%, the top 150 78%, the top 293 95%.
+
+### Guessing ahead from the context (no draft model)
+
+`--spec-type ngram-mod`: 16.1 to 16.4 on the code prompt, 17.2 on the chat tasks. `ngram-map-k` (8-token match,
+16-token draft): 15.9 and 17.8. No gain over 17.8 and 17.5 without it.
+
+The reason, measured with TokenWing's `llama-moe-decode-batch` (real consecutive tokens fed K per call):
+
+| Tokens per call | ms per call | ms per token |
+|---|---|---|
+| 1 | about 38 to 40 in the server (51 to 54 in this tool) | |
+| 2 | 84.5 | 42.2 |
+| 4 | 123.5 | 30.9 |
+| 8 | 198.5 | 24.8 |
+
+A call costs about 46 ms plus 19 ms per token. Two or three guessed tokens per call save nothing; only long
+accepted guesses (copied code) pay. A draft head that guesses 2 to 3 tokens would not gain speed in this engine as
+it is.
+
+### Custom card code
+
+- Patch 2, warps per row on this card generation: 1: 24.9, 2: 25.2, 4: 24.7 to 25.2, 8: 24.6 tok/s. Set to 2.
+- Patch 3, hyper-connection matvecs merged with their small steps (`GGML_CUDA_QWEN4_HC_FUSE=1`): real launches
+  per token 2,789 -> 2,385. Speed: off 24.3 to 25.2, on 24.0 to 24.9. Card busy: off 27.2 to 27.4 ms, on 27.9 ms.
+  No gain: in a normal run a small launch costs only about 3 µs, and the new gate kernel (23 µs) is no faster than
+  the two tuned steps it replaces (14 + 8 µs in the profiler).
+- Profile of the 4-bit file (`GGML_CUDA_PROFILE=1`): 2,789 real launches per token; 227 big matrix products (8 MB
+  and more) at 375 to 560 GB/s, close to the card's memory speed; about 800 small and medium matrix products at 8
+  to 20 µs each; about 1,750 other small steps.
+
+### Where a token's time goes, and what it means
+
+Per layer the card does its fixed work (about 0.58 ms), then the processor computes the experts that are not on a
+card (about 0.2 to 0.5 ms, partly overlapped). 48 layers give 37 to 55 ms per token.
+
+- The processor reads about 0.5 GB of expert weights per token from system memory when the cards serve 63% of the
+  picks, and about 1 GB when they serve 30%. That is the speed limit of the DDR4 memory; more threads do not help.
+- The cards can hold about 14 to 16 GB of the 73 GB of 4-bit experts.
+- Not reached: 30 tok/s. Best: 26.0 on the repeated test at 8K, 17 to 20 with real prompts at 196K.
+
+### Serving it
+
+`server/qwen-tokenwing.sh` (installed as `/ai/models/qwen-tokenwing start|stop|status`): the best setup on the
+daily port 9931, model name `Qwen3.8-Flash-Next`, 196K context, both cards, same API key as the daily server.
+Checked through the port: a tool call comes back correctly, thinking is separated from the answer. OpenCode on the
+Mac lists it as `llama/Qwen3.8-Flash-Next`.

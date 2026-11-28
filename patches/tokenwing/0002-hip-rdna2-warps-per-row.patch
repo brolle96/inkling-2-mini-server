@@ -1,0 +1,37 @@
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 3be3f09..af5edc2 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -455,6 +455,11 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
+ #endif
+ }
+ 
++// warps per row on RDNA2 for one-column matvecs of the simple types (1 = the table as it was)
++#ifndef GGML_HIP_RDNA2_NWARPS
++#define GGML_HIP_RDNA2_NWARPS 2
++#endif
++
+ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
+     if (table_id == MMVQ_PARAMETERS_GENERIC) {
+         switch (ncols_dst) {
+@@ -544,6 +549,20 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
+         if (small_k && ncols_dst == 1) {
+             return halve_iters ? 2 : 1;
+         }
++        // RDNA2 (RX 6000): the table had one warp per row for every type. One column and a type with a simple vec_dot:
++        // GGML_HIP_RDNA2_NWARPS warps per row, as the RDNA3 and RDNA4 tables do (more loads in flight per row).
++        if (ncols_dst == 1 && GGML_HIP_RDNA2_NWARPS > 1) {
++            switch (type) {
++                case GGML_TYPE_Q4_0:
++                case GGML_TYPE_Q4_1:
++                case GGML_TYPE_Q5_0:
++                case GGML_TYPE_Q5_1:
++                case GGML_TYPE_Q8_0:
++                    return GGML_HIP_RDNA2_NWARPS;
++                default:
++                    return 1;
++            }
++        }
+         return 1;
+     }
+     if (table_id == MMVQ_PARAMETERS_TURING) {
