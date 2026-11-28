@@ -470,6 +470,66 @@ Sources: github.com/ewhacc/tandem.cpp (docs/results.md, docs/tuning.md), github.
 and pull 25294, github.com/JustVugg/colibri (docs/tuning.md), github.com/runmyai/tokenwing (docs/how-it-works.md),
 huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF, recipes.vllm.ai/deepseek-ai/DeepSeek-V4.1-Flash.
 
+### 2.8 TokenWing in detail (second round)
+
+Short answer: **there is no ready-made TokenWing file of this model above 3.5 bits, but TokenWing can repack any
+ordinary GGUF file, including the one we already have.** No speed number exists for a 4-bit file or for an AMD card.
+
+The file format:
+
+- A TokenWing model file is still a GGUF (`MODEL.tokenwing.gguf`). The difference: every tensor starts on a
+  4,096-byte boundary, plus a few extra keys and checksums. Plain llama.cpp can open it too.
+- The repo has a repack tool, `tokenwing-tools/experts/make_model_file.py`. It copies the weights byte for byte,
+  so the quality does not change and the full-precision model is not needed. If the experts are spread over
+  several split parts (ours are in parts 2 and 3), the parts must be merged first (`llama-gguf-split --merge`).
+- Each step writes a full new copy. For a 120 GB file plan for 250 to 370 GB of free disk (the agent's estimate).
+  We have 1.6 TB. No timing is published.
+- An older route also exists: an index plus a separate `.experts` file beside an ordinary GGUF.
+
+Files that exist in TokenWing format: only Grawnch's own quantization, at 2.26, under 2.5 and 3.5 bits (the 3.5-bit
+one is 55.2 GB plus the 28.8 GB lookup table). Grawnch's files need a closed plugin (`libqfn_wv_plugin.so`).
+Ordinary 4-bit and higher files that could be repacked: bartowski Q4_K_S 113 GB, Q4_K_M 120 GB, Q5_K_M 135 GB,
+Q6_K 168 GB, Q8_0 188 GB, and the Unsloth files of section 2.1.
+
+How it streams:
+
+- It runs the routers of the next two layers early to predict which experts they will need.
+- It reads with 8 threads straight from the drive (O_DIRECT). Experts that are really picked go first; wrong
+  guesses are cancelled.
+- System memory holds a pool of experts per layer; the most-used ones stay. Video memory holds either whole
+  expert layers or a pool of the hottest experts.
+- The card does attention, routing and prediction. **The processor computes the experts held in system memory**;
+  the card computes the ones in video memory.
+- Needs Linux 5.7 or newer, `vm.max_map_count` of at least 262144, and a file system with direct reads (XFS has
+  them). Its fastest processor code needs AVX-512; our processor has AVX2 only and uses another path.
+- It has a flag of its own for this model family, `--moe-stream-ple-late`.
+
+Speeds for the 3.5-bit file (84 GB), all on NVIDIA cards:
+
+| Machine | TokenWing, write | Note |
+|---|---|---|
+| RTX 5070 Ti laptop 12 GB, 32 GB memory (project, older build) | 32.1 (plain llama.cpp: 3.15) | prompt reading 259 against about 10 |
+| RTX 5060 Ti 16 GB, 32 GB DDR4 (independent user, issue 25) | 12 to 16 with defaults, 22 to 25 tuned | `--moe-stream-vram-reserve 5GiB` |
+| Publisher's card (Grawnch) | 19.5 cold, 25 to 26 with a 20 GiB memory pool | under 12 GB of video memory |
+
+Our cards:
+
+- The docs describe the card path for CUDA and ROCm only. Release 0.2.0 has a ROCm package "for RX 6000/7000/9000".
+- Vulkan: a package exists, but in the one report (an integrated card, issue 20) the card-side expert pool was
+  refused. No reply from the maintainers.
+- Nothing about GTX 16xx cards, and nothing about an AMD and an NVIDIA card in one process.
+- It does not say which llama.cpp version it is built on, so it is not known whether the fixes for this model from
+  October and November are in it. Tool calling (`--jinja`) is not documented.
+
+Data sent out: one record per day (a random install number, date, engine version, system, processor and card
+names; no prompts, no model names), and a daily update check to runmyai.org. `DO_NOT_TRACK=1` stops both.
+
+Maturity: two releases (18 and 21 November), 73 pull requests, three open issues, no reports of wrong output.
+
+Sources: github.com/runmyai/tokenwing (README, docs/adding-a-model.md, how-it-works.md, hardware.md, settings.md,
+building.md, issues 20 and 25, pull 73), huggingface.co/runmyai/Qwen3.8-Flash-Next-TokenWing,
+huggingface.co/Grawnch/Qwen3.8-Flash-Next-WV-v5-3.5bpw-TokenWing, huggingface.co/bartowski/Qwen3.8-Flash-Next-GGUF.
+
 ## 3. Summary and plan
 
 ### 3.1 The research questions, answered
