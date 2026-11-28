@@ -17,6 +17,7 @@ The patched llama.cpp used on the server is: one upstream commit, plus the patch
 | 6 | `0002-vulkan-wider-workgroups-for-depth-mix-and-loop-ctrl.patch` | **Ours.** Runs the depth-mix and first loop-controller kernels with 1,024 workers per group instead of 256, so each worker waits on memory fewer times. | this project |
 | 7 | `0003-vulkan-vec4-loads-for-depth-mix.patch` | **Ours.** A second depth-mix shader that reads four numbers with one memory read. Per launch 10.1 → 4.5 µs; at 196K context 61.3 → 62.9 tok/s, same output. Adds three test cases. Off switch: `GGML_VK_INKLING2_NO_MIX4=1`. | this project |
 | 8 | `0004-vulkan-vec4-loads-for-rms-norm.patch` | **Ours.** A second RMS-norm shader for long rows that reads four numbers with one memory read. Per launch 4.7 → 1.9 µs; at 196K context 62.9 → 64.3 tok/s. Adds 28 test cases. Off switch: `GGML_VK_NO_RMS_NORM4=1`. | this project |
+| 9 | `0005-vulkan-nvfp4-mat-vec-id-rows-rdna2.patch` | **Ours.** The expert matrix step handles 2 rows per work group instead of 4 on this card generation. Per launch 52.8 → 49.8 µs for the larger of the two expert steps; at 196K context 64.4 → 64.8 tok/s, same output. Override: `GGML_VK_FP4_ID_ROWS`. | this project |
 
 The files under `upstream/` are other people's work from llama.cpp, which is MIT licensed. They are kept here so the
 tree can be rebuilt even if those pull requests change. When upstream merges one of them, drop it and move `BASE`
