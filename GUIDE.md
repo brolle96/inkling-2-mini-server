@@ -8,6 +8,18 @@
 
 ---
 
+> **Device names (changed 2026-11-28).** Vulkan numbers the two cards in an order that can change between
+> boots. To make it stable, show Vulkan only the AMD card's driver:
+>
+> ```bash
+> export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json
+> ```
+>
+> With that set, the AMD RX 6950 XT is always `Vulkan0` and the NVIDIA GTX 1660 SUPER is only `CUDA0`.
+> `run-server` and the test scripts set it already; set it yourself when you run a llama.cpp binary by hand.
+> Before this date the AMD card was called `Vulkan1`; older logs and the files in `bench/results.md` from the
+> morning of 2026-11-28 still use that name.
+
 ## 1. Hardware & System Overview
 
 | Component | Detail | Notes for llama.cpp |
@@ -90,9 +102,9 @@ Build script: `/ai/build-all.sh`, log: `/ai/build-all.log`.
 
 | Build dir | Backends | Devices seen | Use case |
 |---|---|---|---|
-| `build-cuda-vulkan` | CUDA + Vulkan + BLAS | `CUDA0` (1660S), `Vulkan0` (1660S), `Vulkan1` (6950 XT), BLAS | **Both GPUs, one model** (~22 GB pooled) |
+| `build-cuda-vulkan` | CUDA + Vulkan + BLAS | `CUDA0` (1660S), `Vulkan0` (6950 XT), BLAS | **Both GPUs, one model** (~22 GB pooled) |
 | `build-cuda` | CUDA + BLAS | `CUDA0` (1660S) | NVIDIA-only benchmarking / dedicated NVIDIA serving |
-| `build-vulkan` | Vulkan + BLAS | `Vulkan0` (1660S), `Vulkan1` (6950 XT) | AMD-only via Vulkan (simplest AMD path) |
+| `build-vulkan` | Vulkan + BLAS | `Vulkan0` (6950 XT) | AMD-only via Vulkan (simplest AMD path) |
 | `build-hip` | HIP + BLAS | `ROCm0` (6950 XT) | AMD-only via ROCm (note: lists as **ROCm0**) |
 
 Binaries: `<build-dir>/bin/llama-server` (also `llama-cli`, etc. if you add `--target` or build all).
@@ -170,13 +182,13 @@ Use `build-cuda-vulkan` and **pin devices explicitly**:
 ```bash
 /ai/llama.cpp/build-cuda-vulkan/bin/llama-server \
   -m /ai/models/your-model-q8_0.gguf \
-  --device CUDA0 --device Vulkan1 \
+  --device CUDA0 --device Vulkan0 \
   -ngl 99 -sm layer \
   -ctk q8_0 -ctv q8_0 -fa on \
   -c 8192 --host 0.0.0.0 --port 8080
 ```
 
-- `--device CUDA0,Vulkan1` — NVIDIA via CUDA (fastest path for it) + AMD via Vulkan.
+- `--device CUDA0,Vulkan0` — NVIDIA via CUDA (fastest path for it) + AMD via Vulkan.
   **Important**: Vulkan also sees the NVIDIA card (`Vulkan0`); without pinning, the same
   physical GPU would be double-booked and thrash.
 - `-ngl all` (or `999`) — offload as much as possible to the GPUs; `auto` is the default.
@@ -219,15 +231,15 @@ cd /ai/models
 
 | Mode | Binary | `--device` | Cards used |
 |---|---|---|---|
-| *(default)* | `build-cuda-vulkan/bin/llama-server` | `CUDA0,Vulkan1` | NVIDIA (CUDA) + AMD (Vulkan) |
+| *(default)* | `build-cuda-vulkan/bin/llama-server` | `CUDA0,Vulkan0` | NVIDIA (CUDA) + AMD (Vulkan) |
 | `cuda` | `build-cuda/bin/llama-server` | `CUDA0` | NVIDIA |
-| `vulkan` | `build-vulkan/bin/llama-server` | `Vulkan1` | AMD |
+| `vulkan` | `build-vulkan/bin/llama-server` | `Vulkan0` | AMD |
 | `hip` | `build-hip/bin/llama-server` | `ROCm0` | AMD |
 
 Notes:
-- In the default mode the **NVIDIA card appears twice** in the Vulkan backend's device list
-  (`Vulkan0` = NVIDIA, `Vulkan1` = AMD). The script pins `CUDA0,Vulkan1` on purpose so the
-  same physical GPU is never double-booked.
+- Without help, the **NVIDIA card would appear twice** (once as `CUDA0`, once as a Vulkan device), and the
+  order of the Vulkan devices changes between boots. The script therefore sets `VK_DRIVER_FILES` so that only
+  the AMD card is a Vulkan device (see the device-name note at the top of this guide).
 - `--split-mode layer` is passed explicitly (it is also the upstream default).
 - **Auth**: the API key lives in `/ai/models/api-keys.txt` and is exported as
   `LLAMA_API_KEY` — the router does **not** forward `--api-key-file` to the per-model child
@@ -250,7 +262,7 @@ Models on this box (`/ai/models/`):
 # AMD via HIP
 /ai/llama.cpp/build-hip/bin/llama-server -m model.gguf -ngl all --device ROCm0 ...
 # AMD via Vulkan
-/ai/llama.cpp/build-vulkan/bin/llama-server -m model.gguf --device Vulkan1 -ngl all ...
+/ai/llama.cpp/build-vulkan/bin/llama-server -m model.gguf --device Vulkan0 -ngl all ...
 # NVIDIA only
 /ai/llama.cpp/build-cuda/bin/llama-server -m model.gguf -ngl all --device CUDA0 ...
 ```
@@ -268,8 +280,8 @@ only the attention/shared parts are offloaded. That is why the VRAM figures stay
 
 | Mode | Model buffer on GPU | MoE cache on GPU |
 |---|---|---|
-| default (CUDA+Vulkan) | layers 0–10 → CUDA0, 11+ → Vulkan1 | CUDA0 511 MiB + Vulkan1 1486 MiB |
-| `vulkan` (AMD only) | Vulkan1 1921 MiB | Vulkan1 1999 MiB |
+| default (CUDA+Vulkan) | layers 0–10 → CUDA0, 11+ → Vulkan0 | CUDA0 511 MiB + Vulkan0 1486 MiB |
+| `vulkan` (AMD only) | Vulkan0 1921 MiB | Vulkan0 1999 MiB |
 | `hip` (AMD only) | ROCm0 1921 MiB | ROCm0 1999 MiB |
 
 `--moe-cache-mib 2000` caches the hottest experts in device memory (split among the GPUs
@@ -321,7 +333,7 @@ instead of uploading them (faster when host RAM reads beat PCIe uploads).
 
 | Item | State |
 |---|---|
-| Main server (`run-server`, port 9931, `models.ini`) | **Unchanged.** Still the original build and presets. Inkling there still writes at ~14 tok/s. |
+| Main server (`run-server`, port 9931, `models.ini`) | Still the original build and presets (Inkling there still writes at ~14 tok/s). One change on 2026-11-28: stable device names, see the note at the top. Backups: `*.bak-2026-11-28-device-names`. |
 | Inkling 2 Mini on a test build, both cards | **Works.** Read 576–920, write 48–68 depending on layout (was 65 / 14). Best so far: `llama.cpp-fusion` (four upstream pieces + our two patches). |
 | Goal | Custom software for this machine for maximum speed. Realistic target on the RX 6950 XT: ~90–115 write, ~1,800–2,200 read (analysis, not yet reached). |
 | Baseline rule | Inkling 2 Mini is the minimum coding quality. Weaker models and 3-bit Inkling files are out. |
@@ -356,10 +368,10 @@ Build notes:
 - The dynamic build needs: `-DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON`
   plus `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DGGML_HIP=ON -DROCM_PATH=/usr -DCMAKE_HIP_ARCHITECTURES=gfx1030 -DGGML_VULKAN=ON`.
   `GGML_NATIVE` must be off with `GGML_BACKEND_DL`. This **does** give CUDA and HIP in one program (devices `CUDA0`,
-  `ROCm0`, `Vulkan0`, `Vulkan1`), which corrects §3.2: the symbol clash only applies to static builds.
+  `ROCm0`, `Vulkan0`), which corrects §3.2: the symbol clash only applies to static builds.
 - Applying PR #33116 onto our tree gave two conflicts, resolved by hand: keep the new push-constant structs in
   `ggml-vulkan-push-constants.h`; keep the existing `max_nmse_err()` override in `tests/test-backend-ops.cpp`.
-- Self-checks passed on `Vulkan1`: `test-backend-ops test -b Vulkan1 -o MUL_MAT_ID` (1292 OK, 0 failed) and the
+- Self-checks passed on `Vulkan0`: `test-backend-ops test -b Vulkan0 -o MUL_MAT_ID` (1292 OK, 0 failed) and the
   fusion tests DEPTH_MIX, LOOP_CTRL, SHORT_CONV, L2_CLIP, SITU (116 OK, 0 failed).
 - The temporary test server listens on `127.0.0.1:9941` only and is stopped after each test.
 
@@ -387,7 +399,7 @@ Inkling has 24 real layers, but layers 6–17 run three times per token. llama.c
 of `--device`; slots 24–47 are the repeat passes and share the weights of layers 6–17. Therefore:
 
 - The **NVIDIA card must be listed first** and can only hold the non-looped layers 0–5. The AMD card keeps the loop.
-- `--device CUDA0,Vulkan1 -ts N,(49-N)` puts the first N layers on the NVIDIA card. Example: `-ts 6,43`.
+- `--device CUDA0,Vulkan0 -ts N,(49-N)` puts the first N layers on the NVIDIA card. Example: `-ts 6,43`.
 - Do not move tail layers with `-ot`: it moves weights but leaves their caches behind (much slower).
 - The 6.6 GB `cudaMalloc` failure seen earlier is upstream issue #32910 (copies of looped experts); it does not occur
   once the experts live on the cards.
@@ -396,7 +408,7 @@ Example (fixed build, 4 layers on NVIDIA, 131K context):
 
 ```bash
 /ai/llama.cpp-fusion/build-cuda-vulkan/bin/llama-server -m /ai/models/Inkling-2-Mini-UD-Q4_K_M.gguf \
-  --device CUDA0,Vulkan1 -ts 4,45 -ngl all --split-mode layer -c 131072 \
+  --device CUDA0,Vulkan0 -ts 4,45 -ngl all --split-mode layer -c 131072 \
   -ctk q8_0 -ctv q8_0 -fa on --load-mode none -t 6 -tb 20 -b 512 -ub 512 --jinja --parallel 1
 ```
 
@@ -517,7 +529,7 @@ way).
 ### 6.7 Where the time goes (AMD card, Vulkan, `GGML_VK_PERF_LOGGER=1`)
 
 - Each token is one uninterrupted piece of work on the card (2 graph splits: a tiny CPU embedding lookup, then
-  everything on `Vulkan1`).
+  everything on `Vulkan0`).
 - While writing, the card is at full clock (2685 of 2720 MHz), 90–99% busy, ~225 W. Power-profile tweaks are not a lever.
 - **Writing, before fusion:** ~21 ms per token; big matmuls 41% (they already run at 64–81% of the card's 576 GB/s
   memory bandwidth); **~5,000 small operations at ~2 µs each take 59%**.
@@ -576,6 +588,9 @@ way).
 
 ### 6.9 Known behaviours and pitfalls found today
 
+- **Card numbering changes between boots.** After a power-off and start on 2026-11-28 15:12 the two Vulkan
+  devices swapped numbers and `/sys/class/drm/card0` / `card1` swapped too. Fixed by `VK_DRIVER_FILES` (see the
+  note at the top); scripts find the AMD card's status files by vendor id `0x1002`, not by card number.
 - The AMD card runtime-suspends 5 s after last use (`power/control = auto`). Its VRAM contents are then moved into
   system RAM and moved back on the next request: slow first response after a pause. `mem_info_vram_used` shows ~16 MiB
   while suspended. Fix when wanted: `amdgpu.runpm=0` or a udev rule setting `power/control=on` (higher idle power).

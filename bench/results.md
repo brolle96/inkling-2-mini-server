@@ -225,3 +225,11 @@ So CUDA graphs make no difference here, the CUDA fusions are worth about 3%, and
 and not at full clock. Not done yet: the long-context test with the full-attention layer kept off the NVIDIA card
 (`-ts 5,44` at 131072 with a 100K prompt), and per-operation timing on the CUDA side.
 Qwen3.8-Flash-Next UD-IQ3_XXS: download complete, all 4 parts match the publisher's SHA-256 checksums; not tested yet.
+
+## 2026-11-28 15:12, device names changed
+
+The server was powered off and started again. Afterwards the two Vulkan devices had swapped numbers (the AMD card was `Vulkan0`, the NVIDIA card `Vulkan1`) and `/sys/class/drm/card0`/`card1` had swapped too. Every result above this point uses the old name `Vulkan1` for the AMD card.
+
+From here on `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json` is set by `run-server` and by `bench/start-test.sh`, so the AMD card is always `Vulkan0` and the NVIDIA card is only `CUDA0`.
+
+Check of the main server's config after the fix (main build `/ai/llama.cpp`, the `Qwen-35b` preset's settings, `--device Vulkan0,CUDA0`, context 196608): loads 15,270 MiB on the AMD card and 4,584 MiB on the NVIDIA card; read 637, write 58.5.

@@ -30,7 +30,7 @@ Then build on the server, in that folder, the same way as the other trees (see G
 
 ## Checking a change
 
-1. `test-backend-ops test -b Vulkan1 -o SHORT_CONV,DEPTH_MIX,LOOP_CTRL,L2_CLIP,SITU,TOPK_MOE,MUL_MAT_ID` must report no failures.
+1. `test-backend-ops test -b Vulkan0 -o SHORT_CONV,DEPTH_MIX,LOOP_CTRL,L2_CLIP,SITU,TOPK_MOE,MUL_MAT_ID` must report no failures.
 2. With `GGML_VK_PERF_LOGGER=1`, the merged step's name must appear in the timings. A passing test does not prove the
    merge is used in the real model.
 3. `bench/probe_tokens.py` on the old and the new build, then `bench/compare_probes.py`. A new merge should differ from

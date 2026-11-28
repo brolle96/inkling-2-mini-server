@@ -42,8 +42,8 @@ PORT=9931
 #             would override the per-section `device` keys in models.ini and
 #             break models that must be pinned to one card (e.g. Inkling-2-Mini
 #             cannot allocate its ~6.6 GiB CUDA0 pp compute buffer and has to
-#             run on Vulkan1 alone). The [*] section of models.ini supplies the
-#             default Vulkan1,CUDA0 list instead.
+#             run on Vulkan0 alone). The [*] section of models.ini supplies the
+#             default Vulkan0,CUDA0 list instead.
 #   cuda    : NVIDIA only
 #   vulkan  : AMD only, via Vulkan (RADV)
 #   hip     : AMD only, via ROCm/HIP (shows up as ROCm0)
@@ -54,7 +54,7 @@ MODE="${1:-default}"
 case "$MODE" in
     default)      BUILD=build-cuda-vulkan; DEVICES=""               ;;
     cuda)         BUILD=build-cuda;        DEVICES="CUDA0"         ;;
-    vulkan)       BUILD=build-vulkan;      DEVICES="Vulkan1"       ;;
+    vulkan)       BUILD=build-vulkan;      DEVICES="Vulkan0"       ;;
     hip)          BUILD=build-hip;         DEVICES="ROCm0"         ;;
     *)
         echo "ERROR: unknown mode '$MODE' (use: cuda | vulkan | hip, or none for both GPUs)" >&2
@@ -82,6 +82,13 @@ if [ -z "${LLAMA_API_KEY:-}" ]; then
     exit 1
 fi
 export LLAMA_API_KEY
+
+# Show Vulkan only the AMD card's driver (RADV). The order in which Vulkan numbers the two
+# cards changes between boots: on 2026-11-28 Vulkan0 and Vulkan1 swapped after a restart and
+# every preset pointed at the 6 GB NVIDIA card. With only this driver file visible the AMD
+# card is always Vulkan0, and the NVIDIA card is reachable only as CUDA0, so it can never be
+# used twice by mistake. The children inherit this like they inherit the API key.
+export VK_DRIVER_FILES="${VK_DRIVER_FILES:-/usr/share/vulkan/icd.d/radeon_icd.x86_64.json}"
 
 echo "mode:   $MODE"
 echo "binary: $BIN"

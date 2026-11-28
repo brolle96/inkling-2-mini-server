@@ -11,15 +11,21 @@
 DIR=/ai/llama.cpp-vkfix
 BIN=${BIN:-$DIR/build-cuda-vulkan/bin/llama-server}
 MODEL=${MODEL:-/ai/models/Inkling-2-Mini-UD-Q4_K_M.gguf}
-DEVICES=${DEVICES:-CUDA0,Vulkan1}
+# Show Vulkan only the AMD card's driver. The order in which the two cards are numbered changes between boots
+# (seen 2026-11-28: Vulkan0/Vulkan1 swapped after a restart). With this the AMD card is always Vulkan0 and the
+# NVIDIA card is only reachable as CUDA0.
+export VK_DRIVER_FILES=${VK_DRIVER_FILES-/usr/share/vulkan/icd.d/radeon_icd.x86_64.json}
+DEVICES=${DEVICES:-CUDA0,Vulkan0}
 SPLIT=${SPLIT:-6,43}
+# the AMD card's status files, found by vendor id (card0/card1 also swap between boots)
+AMD_SYS=$(for c in /sys/class/drm/card?/device; do [ "$(cat "$c/vendor" 2>/dev/null)" = 0x1002 ] && echo "$c"; done | head -1)
 PORT=9941
 LOG=$DIR/test-logs/t1.log
 PIDF=$DIR/test-logs/t1.pid
 mkdir -p $DIR/test-logs
 
 mem() {
-    echo "$1: NVIDIA $(nvidia-smi --query-gpu=memory.used --format=csv,noheader) of 5758 MiB usable | AMD $(( $(cat /sys/class/drm/card1/device/mem_info_vram_used) / 1048576 )) of 16368 MiB | AMD overflow into system RAM $(( $(cat /sys/class/drm/card1/device/mem_info_gtt_used) / 1048576 )) MiB | process RAM $(( $(ps -o rss= -p "$(cat $PIDF 2>/dev/null)" 2>/dev/null || echo 0) / 1024 )) MiB"
+    echo "$1: NVIDIA $(nvidia-smi --query-gpu=memory.used --format=csv,noheader) of 5758 MiB usable | AMD $(( $(cat "$AMD_SYS/mem_info_vram_used") / 1048576 )) of 16368 MiB | AMD overflow into system RAM $(( $(cat "$AMD_SYS/mem_info_gtt_used") / 1048576 )) MiB | process RAM $(( $(ps -o rss= -p "$(cat $PIDF 2>/dev/null)" 2>/dev/null || echo 0) / 1024 )) MiB"
 }
 
 stop() {
