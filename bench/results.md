@@ -824,3 +824,25 @@ Prediction settings tried on the 4-bit file (with the patch on):
 | No plan and no early work on the card (`--moe-stream-plan 0 --moe-stream-needed-early 0` and what depends on them) | 18.6 | 25.2 ms | 52.0 ms |
 
 Less prediction means less work for the card but a slower token: the card and the processor then overlap less.
+
+## 2026-11-28 22:20, TokenWing on Vulkan (4-bit file, AMD card)
+
+Build `/ai/tokenwing/build-vulkan` (`-DGGML_VULKAN=ON`, otherwise as the ROCm build), same flags as the best ROCm
+run plus `--moe-stream-vram-chunk auto` (AMD under Vulkan allows 4 GiB per buffer, so the pool is split).
+
+| Path | Read | Write | Processor per token | Expert picks served by memory / card / disk |
+|---|---|---|---|---|
+| ROCm (with patch 1) | 99 to 110 | **25.2** | 15.0 ms | 35% / 63% / 1.2% |
+| Vulkan | 71 to 81 | **14.2** | 34.4 ms | 94.1% / 3.6% / 2.3% |
+
+It loads and gives the same kind of answer, but its log lists what is missing on Vulkan:
+
+- No early work on the card while the processor computes ("the GPU backend has no guess-mark functions").
+- The card pool cannot follow the text ("no device-wide wait"), so it keeps a fixed set of 22 experts per layer
+  in id order. Only 3.6% of the picks hit it, so the processor computes almost every expert (34 ms per token).
+- The parallel card pass and the prompt split are off for the same reason.
+- "fused top-k mask not supported" (its Vulkan code is older than our plain llama.cpp).
+- Direct reads fall back to buffered reads ("Bad address").
+
+So TokenWing's speed comes from card features that exist only for CUDA and ROCm. For this engine ROCm is the
+right path; Vulkan's cheaper small steps do not make up for it.
