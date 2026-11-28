@@ -438,7 +438,7 @@ a chat answer wrote at 64.6 tok/s, and a tool call was returned correctly.
    chosen or written.
 7. **OpenCode settings** for long sessions: prompt cache (`-cms 2048`, `--cache-ram 16384`), a helper slot for
    titles and summaries. Not started.
-8. **Qwen3.8-Flash-Next:** its own hand-over file, `docs/next-session-qwen3.8-flash-next.md`.
+8. **Qwen3.8-Flash-Next:** its own hand-over file, `docs/next-session-qwen3.8-flash-next.md`. Research before the first load (what is in the file, llama.cpp support, quality of the 3-bit file, coding test, first test plan): `docs/qwen3.8-flash-next-research.md`.
 
 **Tried and dropped** (so nobody repeats it): large work groups for the matrix shaders; more rows per group for the
 8-bit matrix shaders; `vec4` loop-controller shaders (step 10% faster, whole token unchanged); five layers on the
@@ -458,7 +458,7 @@ card (60.4); layers 18–21 only on the NVIDIA card (AMD card overflows); `power
 | Inkling native-format file | Downloaded: `/ai/models/Inkling-2-Mini-NVFP4.gguf` (17.63 GB, checksum verified 2026-11-28). Not tested yet; kept to compare quality later. |
 | Goal | Custom software for this machine for maximum speed. Realistic target on the RX 6950 XT: ~90–115 write, ~1,800–2,200 read (analysis, not yet reached). |
 | Baseline rule | Inkling 2 Mini is the minimum coding quality. Weaker models and 3-bit Inkling files are out. |
-| Qwen3.8-Flash-Next | Downloaded to `/ai/models/Qwen3.8-Flash-Next-UD-IQ3_XXS/` (83.6 GB, 4 parts, all SHA-256 checksums verified 2026-11-28). Not tested yet. |
+| Qwen3.8-Flash-Next | Downloaded to `/ai/models/Qwen3.8-Flash-Next-UD-IQ3_XXS/` (83.6 GB, 4 parts, all SHA-256 checksums verified 2026-11-28). Not loaded yet. Research done 2026-11-28, see `docs/qwen3.8-flash-next-research.md`: coding quality of the 3-bit file is uncertain, expect 12–24 tok/s writing with stock llama.cpp, always start it with `--load-mode mmap -lzm on`. |
 | DeepSeek V4.1 Flash 1017 | Skipped: smallest file is 233 GB, expected 2–4 tok/s here. |
 
 ### 6.2 Why Inkling 2 Mini was slow
