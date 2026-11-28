@@ -207,6 +207,67 @@ Sources: docs.harborframework.com (quick start, run-a-job), vercel.com/docs/ai-g
 aider.chat/docs/leaderboards, hal.cs.princeton.edu/swebench_verified_mini, mini-swe-agent.com,
 arxiv.org/html/2602.07150v2 (run-to-run variation).
 
+### 2.4 Where to put the experts, and the speed to expect
+
+Short answer: **put whole layers of experts on the cards with `--n-cpu-moe N`, keep the other experts in system
+memory, leave the lookup table on disk. Expect about 12 to 24 tok/s writing with stock llama.cpp, and slow prompt
+reading.** The speed figure is the agent's estimate from reports on similar machines; none has an AMD card like ours.
+
+Why not the expert cache:
+
+- **The cache keeps a second copy.** A cached expert is on the card and still in system memory. So the cache does
+  not reduce the memory needed, and all experts (47,963 MiB) do not fit in our system memory alone. Layers placed
+  on a card with `--n-cpu-moe` have no copy in system memory. This agrees with the arithmetic in section 1.3.
+- **Expert use is close to uniform.** There are few "hot" experts. Measured hit rates on one RTX 4090: 72% with a
+  6.5 GB cache, 77% with 11 GB. On a slow link the break-even was estimated at about 79%.
+- **The cache only works for batches of 32 tokens or fewer** (pull 29887), so it does not help prompt reading.
+- **Bad reports on our card generation with Vulkan:** an RX 6900 XT user had load failures and got slower with the
+  cache (issue 30697, on Qwen3.6: 26 tok/s without, 16 with a 4 GB cache). Another user got endless `/////` output
+  with the cache on Vulkan, while ROCm worked and was about twice as fast. This matches our own Qwen3.6
+  measurement (cache halved the speed).
+- If the cache is tried at all: with `--moe-cache-cpu-share` near 1 (misses run on the processor), and on ROCm.
+
+Speed reports for this model with stock llama.cpp (forum posts):
+
+| Machine | File | Settings | Read, tok/s | Write, tok/s |
+|---|---|---|---|---|
+| RTX 5070 Ti + 5060 Ti, 64 GB | IQ3_XXS | automatic fit, 32K | 87 | 23.3 |
+| RTX 5070 Ti 16 GB, about 62 GB memory in use | IQ3_XXS | `--cpu-moe` | 53 to 176 | 20 to 24 |
+| RTX 3090, 128 GB DDR4-3600 | Q4_K_XL | `--n-cpu-moe 41`, 8-bit cache | 65 | 19 |
+| RTX 3060 12 GB, 64 GB DDR4-2666 | Q2_K_XL | `-ncmoe 44` | 215 | 18 |
+| RX 9070 XT, Vulkan | IQ1_S | `-ngl 8 --cpu-moe` | | about 6 |
+
+Note the reading speeds: 53 to 215 tok/s, against about 590 for Inkling here. A first prompt of 15,000 tokens (a
+coding agent's instructions and tool list) would take one to five minutes. After that the prompt cache helps.
+
+The higher numbers in section 2.6 (33 to 51 tok/s) are from other engines (tandem.cpp, colibri), not stock
+llama.cpp.
+
+Context memory (measured by a user, issue 30005): 10.9 KiB per token for the attention cache plus 3.2 KiB for the
+indexer. That is about 0.9 GiB at 65K, 1.8 GiB at 131K and 3.5 GiB at 262K. This matches my estimate in 1.3.
+
+Known problems to watch for:
+
+- An 8-bit cache (`-ctk q8_0 -ctv q8_0`) crashed on an early build (`self_k_rot`); the workaround was
+  `LLAMA_ATTN_ROT_DISABLE=1`. Later users ran it without problems. Not known for our commit.
+- A separate crash with several slots: use `--parallel 1` (we already do).
+- `--load-mode dio` with a large cache caused out-of-memory crashes.
+
+Open work in llama.cpp that may help later: pull 32076 (fewer waits, 3 to 25% on CUDA), 30594 (pre-filled cache,
+mixed execution), 31850 (separate upload path, no gain claimed).
+
+Not found: a comparison of processor speed between this file's formats and the Q3_K formats for this model; any
+advice on read-ahead, swap or huge pages; sizes of the working buffers.
+
+What this means for the bigger files (my calculation): the cards can hold about 19,000 MiB of weights after
+context and working space. Then system memory must hold about 33,300 MiB for our file, 38,900 MiB for UD-Q3_K_XL
+and 42,900 MiB for UD-IQ4_XS, out of about 45,000 MiB. So UD-Q3_K_XL fits with a small margin; UD-IQ4_XS does not
+fit safely.
+
+Sources: github.com/ggml-org/llama.cpp pulls 29887, 30966, 30112, 31233, 31853, 32076, 30594, 31850 and issues
+30697, 31675, 30005; huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF discussions 3 and 24;
+github.com/kekzl/imp/issues/2613.
+
 ### 2.5 Chat template, tool calling and thinking
 
 Settings to start with on the server (source in brackets):
