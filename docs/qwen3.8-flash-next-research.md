@@ -86,8 +86,97 @@ estimate is under 1 GB per 65,536 tokens with an 8-bit cache. The first load wil
 
 ## 2. Web research
 
-Not written yet: six research agents are running (quality of the 3-bit file, a coding test, llama.cpp support,
-expert placement and speed, chat template and tools, other engines).
+Six research agents (Opus, medium effort, web only), 2026-11-28 evening. Everything in this section is a web claim
+that nobody has verified here. "Publisher" means the number comes from the maker of the model or file.
+
+### 2.1 Is the 3-bit file good enough for coding?
+
+Short answer: **not known. It is about even with Inkling 2 Mini, with low confidence.** Nobody has tested this
+3-bit file against Inkling 2 Mini with the same test.
+
+At full precision (publisher numbers, only two tests are shared by both model cards):
+
+| Test | Qwen3.8-Flash-Next | Inkling 2 Mini | Qwen3.8-27B |
+|---|---|---|---|
+| DeepSWE 1.1 | 58.7 | 48.2 | 42.2 (same on both cards, so this test is comparable) |
+| Multilingual | 81.0 | 73.7 | 73.8 / 70.0 (the cards disagree, so not comparable) |
+
+So at full precision Flash-Next is clearly ahead (+10.5 on DeepSWE). The question is how much the 3-bit file loses.
+
+Loss of the Unsloth files, measured by Unsloth (share of tokens where the file picks the same first choice as the
+full model, and the divergence):
+
+| File | Size, GB | Same first choice | Divergence |
+|---|---|---|---|
+| **UD-IQ3_XXS (ours)** | 83.6 | **85.4%** | **0.165** |
+| UD-Q3_K_XL | 89.5 | 88.3% | 0.107 |
+| UD-IQ4_XS | 93.7 | 89.6% | 0.084 |
+| UD-Q4_K_XL | 111.3 | 92.3% | 0.047 |
+| Q8_0 | | 94.1% | 0.027 |
+
+For comparison: the Inkling file is almost lossless (ggml-org reports a divergence of 0.0029 for the native-format
+file; another model and text, so only a rough comparison).
+
+Other evidence:
+
+- ISTA-DASLab measured their own 3-bit file (75.8 GB): LiveCodeBench 86.3 against 87.4 at full precision.
+- Unsloth says even their 1-bit file still scores DeepSWE 54.0. No coding table for our file.
+- User reports are mixed: one user got 89% on 128 own tasks with a 3-bit file (72% for Qwen3.8-27B); another called
+  IQ3_XXS "significantly degraded"; several prefer IQ3_S. One blog saw broken tool calls with IQ3_XXS on the Strata
+  engine, and a linked issue says the same weights worked in llama.cpp.
+- No independent test of either model (vals.ai, Artificial Analysis) was found.
+
+Other files that exist:
+
+- Unsloth: the table above. The lookup table can be swapped separately (28.8 GB as IQ4_NL, up to 102 GB).
+- bartowski: IQ3_XXS 88.0 GB, IQ3_M 93.2, IQ4_XS 97.7 ("recommended"), Q4_K_M 119.6.
+- ISTA-DASLab: precision chosen per layer; IQ3_XXS 75.8 GB, IQ3_S 83.6 GB; also a "Coder" build with half of the
+  experts removed.
+- No other model at or above the Inkling baseline was found for this machine.
+
+What this means for us (my reading): the lookup table stays on disk, so what counts is the file size minus 28.8 GB.
+UD-Q3_K_XL would need about 57,900 MiB in memory and UD-IQ4_XS about 61,900 MiB, against about 67,000 MiB that we
+have. A better file may still fit, at the cost of a 6 to 10 GB bigger download (about two hours for the whole file).
+
+Sources: thinkingmachines.ai/model-card/inkling-2-mini, huggingface.co/Qwen/Qwen3.8-Flash-Next,
+unsloth.ai/docs/models/qwen3.8-next, huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF,
+huggingface.co/bartowski/Qwen3.8-Flash-Next-GGUF, huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF,
+huggingface.co/ggml-org/Inkling-2-Mini-GGUF, news.ycombinator.com/item?id=49953495, arxiv.org/html/2610.20353v1.
+
+### 2.6 Other engines
+
+Short answer: **tandem.cpp is the one rival worth testing**, after stock llama.cpp with its own expert cache.
+
+| Engine | Reads our file? | AMD path | Tested on our card generation? | Sends data out |
+|---|---|---|---|---|
+| tandem.cpp v0.5.2 (27 Nov) | Yes | ROCm | One user report on an RX 6800 | Nothing stated |
+| colibri v2.2.0 (22 Nov) | Yes, after `coli import` | Vulkan | No | Nothing stated |
+| TokenWing v0.2.0 (21 Nov) | No, own 84 GB format | ROCm and Vulkan packages | Package lists RX 6000 | Yes, unless switched off |
+| Strata 0.2.23 | Not our file (75.8 GB download) | ROCm, "experimental" | No | Daily update check |
+
+- **tandem.cpp** (`ewhacc/tandem.cpp`, MIT): a patch on a llama.cpp of 28 October. Keeps the most-used experts in a
+  cache on the card, lets the processor compute part of the misses, reads the rest from memory or disk, and tunes
+  the split itself. Author's numbers for this model (IQ3_S file): 76.5 tok/s on an RTX 5070 Ti 16 GB with 64 GB of
+  memory, 50.9 with 32 GB. A user built it for our card generation (RX 6800, ROCm 7.2.4, `-DGPU_TARGETS=gfx1030`)
+  without changes; on a smaller model it was slower than stock at first and faster once the cache was warm (54
+  against 30). An independent test on an RX 9070 XT: tandem 45.5 against 32.6 for stock llama.cpp with its expert
+  cache. No Vulkan. Nothing about an AMD and an NVIDIA card together. Cost: no download, a ROCm build by hand.
+- **colibri** (`JustVugg/colibri`, Apache 2.0): lists Unsloth's 3-bit file; 33 tok/s on Vulkan and 41.5 on CUDA on
+  an unnamed card. Its measured runs used 62 GB of system memory (we have 46). Never tested on our card generation.
+- **TokenWing**: needs its own file layout, so a new 84 GB download. No speeds published for this model.
+- **Strata**: our file is not supported, needs about 53 GB of system memory, and says mixed AMD/NVIDIA runs are not
+  supported.
+- Nothing was found about RustingStrata or RedStrata for this model. ds4 (antirez) runs it on Metal or CUDA only.
+- No speed report for this model on an RX 6800/6900/6950 was found for any engine.
+
+These reports put the expected writing speed higher than the hand-over note's 10 to 25 tok/s: machines with one
+16 GB card report 33 to 51. None of them is our machine.
+
+Sources: github.com/ewhacc/tandem.cpp (and issue 3), itlab.cl/en/llama-cpp-b12191-vs-tandem-cpp-expert-cache-amd,
+github.com/JustVugg/colibri, github.com/runmyai/tokenwing, github.com/Niko1221/Strata,
+github.com/ggml-org/llama.cpp/pull/27742 (model support), pull/30966 (expert cache).
+
+Still running: the agents for the coding test, llama.cpp support, expert placement and speed, and the chat template.
 
 ## 3. Plan for the first test
 
