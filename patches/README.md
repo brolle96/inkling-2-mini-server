@@ -15,6 +15,7 @@ The patched llama.cpp used on the server is: one upstream commit, plus the patch
 | 4 | `upstream/0004-pr32957-vulkan-topk-moe-with-bias.patch` | Merges Inkling's expert-selection chain into one step, and lets the sum of the 8 expert results run as one step. | llama.cpp pull request 32957 by Jeff Bolz, open on 2026-11-28; two merge conflicts resolved by hand |
 | 5 | `0001-vulkan-fuse-short-conv-with-in-place-state.patch` | **Ours.** Lets the short-conv merge run when the model reads its recurrent state in place, and adds tests for that case. | this project |
 | 6 | `0002-vulkan-wider-workgroups-for-depth-mix-and-loop-ctrl.patch` | **Ours.** Runs the depth-mix and first loop-controller kernels with 1,024 workers per group instead of 256, so each worker waits on memory fewer times. | this project |
+| 7 | `0003-vulkan-vec4-loads-for-depth-mix.patch` | **Ours.** A second depth-mix shader that reads four numbers with one memory read. Per launch 10.1 → 4.5 µs; at 196K context 61.3 → 62.9 tok/s, same output. Adds three test cases. Off switch: `GGML_VK_INKLING2_NO_MIX4=1`. | this project |
 
 The files under `upstream/` are other people's work from llama.cpp, which is MIT licensed. They are kept here so the
 tree can be rebuilt even if those pull requests change. When upstream merges one of them, drop it and move `BASE`

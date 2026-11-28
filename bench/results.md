@@ -392,3 +392,42 @@ another: a plain multiply takes 1.8 µs, the weight norm with 9 loop rounds 4.7 
 10.4 µs. Plan: rewrite the slow small steps so every worker handles four numbers at once and reads each input once.
 
 The NVIDIA side cuts each token into 3 pieces only, uses recorded launches (`USE_GRAPHS = 1`), and reports no fallback.
+
+## 2026-11-28 evening, faster depth-mix shader (our patch 3)
+
+Tree `/ai/llama.cpp-fusion`, branch `test-loads4`, commit `b0bdbf9c6`. The unchanged build is kept next to it as
+`build-cuda-vulkan/bin/llama-server.ref`.
+
+What was tried, time per depth-mix launch in the real model (AMD alone, `GGML_VK_PERF_LOGGER=1`):
+
+| Version | RMS_NORM form | CONCAT form |
+|---|---|---|
+| Old shader (scalar reads, group of 1024, two passes of 2.25 rounds) | 10.1 µs | 8.9 µs |
+| Four elements per worker written as four scalar reads, rows kept in a local array | 9.5 µs | 9.7 µs |
+| Same with real `vec4` reads, rows kept in a local array | 9.4 µs | 9.6 µs |
+| `vec4` reads, rows read again in the second pass, group of 32 | 27.0 µs | 24.2 µs |
+| ... group of 64 | 13.9 µs | 11.7 µs |
+| ... group of 128 | 8.4 µs | 8.2 µs |
+| ... group of 256 | 6.0 µs | 6.4 µs |
+| ... group of 512 | 4.9 µs | 5.5 µs |
+| ... group of 1024 (chosen) | **4.5 µs** | **5.3 µs** |
+
+Lessons: the time follows the number of reads one worker makes in a row, so wide groups and `vec4` reads win; the
+driver does not merge four neighbouring scalar reads into one; keeping 16 loaded rows in a local array is slow
+(probably kept in memory instead of registers), reading them a second time is faster.
+
+Whole model, `-ts 6,43`, 196608 context, standard test, 4 runs each, same binary with the switch:
+
+| Depth mix | Read | Write |
+|---|---|---|
+| old (`GGML_VK_INKLING2_NO_MIX4=1`) | 589.0 | 61.3 |
+| new | 593.1 | **62.9** (62.8, 62.6, 63.0, 63.0) |
+
+Output checksum identical (`d0670fbcb6`). Self-checks: `test-backend-ops -o DEPTH_MIX` 28/28 with the new shader and
+28/28 with the old one (3 cases added: a row length that is not a multiple of 4, and two rows longer than one round).
+
+### 196K context filled almost completely (before this patch, `llama-server.ref` build)
+
+`-ts 6,43`, 196608 context, prompt of 189,865 tokens, 200 tokens written: read 200.6 tok/s on average (952 s in
+total), write 34.9 tok/s with all of it loaded. Memory afterwards: NVIDIA 5,422 MiB, AMD 15,713 MiB plus 834 MiB of
+driver-managed system memory. The standard test right after it: 555 / 60.9. So 196K works when full.
