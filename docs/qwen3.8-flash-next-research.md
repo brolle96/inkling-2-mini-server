@@ -134,6 +134,47 @@ Seen in the publisher's file list, **not downloaded**: the draft head that the 3
 question of section 2.1). `mtp-Qwen3.8-Flash-Next-Q8_0.gguf` is 4.14 GB; a 4-bit version is 2.79 GB, and "shared"
 versions are 1.91 to 2.79 GB. Whether llama.cpp's `--spec-type draft-mtp` uses it for this model is not checked.
 
+### 1.7 TokenWing built and the 3-bit file repacked (2026-11-28 19:04 to 19:17, owner's decision)
+
+Nothing has been run on a card yet: the Inkling server still held both cards.
+
+- **Source:** `github.com/runmyai/tokenwing`, branch `main`, commit `2397632` (release 0.2.0 of 21 November), a
+  shallow copy in `/ai/tokenwing` (217 MB). It reports itself as version `0.8.0-dev`.
+- **Build:** `/ai/tokenwing/build-hip`, ROCm for the AMD card, the same settings as our working ROCm build of
+  llama.cpp: `-G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_HIP=ON -DROCM_PATH=/usr
+  -DCMAKE_HIP_ARCHITECTURES=gfx1030 -DGPU_TARGETS=gfx1030 -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_UI=OFF
+  -DFETCHCONTENT_FULLY_DISCONNECTED=ON`. It took about four minutes and gave warnings only. Programs:
+  `llama-server`, `llama-cli`, `llama-completion`, `llama-gguf-split`, `llama-moe-trace` (records which experts a
+  text picks) and `llama-moe-decode-batch` (compares outputs).
+- **No data can leave.** Read in `tools/server/server-usage-stats.cpp`: the daily usage record goes to a Google
+  Firestore database and the update check to `runmyai.org/api/releases`. `DO_NOT_TRACK=1` switches both off. On
+  top of that our build has no HTTPS support (`-DLLAMA_OPENSSL=OFF`), and the code then sends nothing at all.
+  The build itself needed no network either.
+- **One system package was added** for the repack tools: `python3-numpy` 2.5.5 from the Fedora repository
+  (`dnf remove python3-numpy` undoes it).
+- **The repacked file:** `/ai/models/Qwen3.8-Flash-Next-UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS.tokenwing.gguf`,
+  83.63 GB. The tool read it back and reported: all 83,615,413,760 tensor bytes identical to the source, all 1,224
+  tensors on 4,096-byte boundaries. The weights are the same as in the file we downloaded.
+- **How it was made:** TokenWing's tools do not accept Unsloth's split layout, where part 1 holds settings only
+  (the index tool calls it "a partial download", and the sidecar tool then fails on the header). So the four parts
+  were merged first with `llama-gguf-split --merge` (25 seconds) into `...-merged.gguf` (83.63 GB), and that file
+  was repacked with `tokenwing-tools/experts/make_model_file.py` (61 seconds to write, 198 to check). The merged
+  file is only an intermediate copy and can be deleted.
+- **The rule on expert sizes** is looser than TokenWing's notes say: the code needs every expert slice to be a
+  multiple of 512 bytes (ours all are), not of 4,096.
+
+Open before the first run:
+
+- TokenWing's notes give full start commands for NVIDIA cards and for processor-only use, and only for the models
+  Flint and Ling. There is **no published command for this model and none for an AMD card**. The command has to be
+  put together from the Ling command and the flags for this model family in `docs/settings.md`
+  (`--moe-stream-ple-late`, `--moe-stream-hc-share`, `--moe-stream-rs-window` and others). Its notes say that
+  without the full set of flags most speed-ups are off.
+- Its commands start the server through `systemd-run` with a memory limit and no swap, so only the server is
+  stopped if memory runs out.
+- The notes have a profile for a 6 GB NVIDIA card. So TokenWing on the GTX 1660 SUPER (its best-tested path, but
+  our slow card) is a second thing to try next to the AMD card.
+
 ### 1.4 State of the server (2026-11-28 18:20)
 
 - The optimized Inkling server is running on the daily port and uses both cards. A Qwen test needs it stopped
