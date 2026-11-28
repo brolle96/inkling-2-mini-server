@@ -496,3 +496,41 @@ Summary: ROCm reads 9–15% faster, writes 35–41% slower, and needs more memor
 Vulkan's 738 MiB), so the goal layout does not fit. A written token takes 22.9 ms on ROCm against 13.5 ms on Vulkan.
 About 7.7 ms of each is the big matmuls, the rest is small launches: roughly 6 µs per launch on ROCm against 2 on
 Vulkan (estimate from the totals).
+
+## 2026-11-28 night, more Vulkan work after the goal
+
+Fresh per-step timing of one written token, AMD card alone, build `0789d7408` (`GGML_VK_PERF_LOGGER=1`): 13.58 ms.
+Expert matmuls 4.16 ms (NVFP4 2.32 + 1.41, q5_K 0.24, q8_0 0.19), 8-bit matmuls 3.01 ms (3072x2304 1.52, 2304x3072
+0.76, 1024x2304 0.59, 384x2304 0.14), output layer 0.87 ms, loop controller 0.73 ms, sliding-window attention 0.59 ms,
+depth mix 0.57 ms, copies 0.43 ms, short convolution 0.42 ms, norm with weight 0.28 ms, about 40 other kinds 2.5 ms.
+Most small steps now take 1.8–2.3 µs each, which is the floor for a launch on this card.
+
+### Work-group settings of the matrix-times-vector shaders (kept: our patch 5)
+
+Per launch, AMD alone, with temporary switches:
+
+| Setting | NVFP4 8x2304x2304 | NVFP4 8x2304x1152 | q8_0 3072x2304 | q8_0 2304x3072 | q8_0 1024x2304 | q8_0 384x2304 |
+|---|---|---|---|---|---|---|
+| default (group of 32; 4 rows per group for NVFP4, 1 for q8_0) | 52.8 | 32.0 | 15.85 | 15.94 | 6.50 | 3.00 |
+| large groups (128) | 67.8 | 44.7 | 16.99 | 15.73 | 7.48 | 2.81 |
+| NVFP4 rows 1 / 2 / 3 / 8 / 16 | 49.4 / **49.8** / 52.0 / 63.3 / 62.0 | 32.8 / 31.8 / 31.3 / 31.0 / 36.2 | | | | |
+| q8_0 rows 2 / 3 / 4 / 6 / 8 | | | 15.93 / 15.46 / 14.51 / 15.40 / 16.21 | 15.64 / 14.77 / 14.95 / 14.89 / 15.99 | 5.73 / 6.40 / 6.29 / 9.22 / 8.49 | 3.21 / 4.94 / 4.56 / 6.81 / 8.20 |
+
+Whole model at 196K (`-ts 6,43`): default 64.3; NVFP4 rows 2 → 65.0; NVFP4 rows 2 + q8_0 rows 2 → 64.5; NVFP4 rows 2 +
+q8_0 rows 4 → 64.2. Only the NVFP4 setting helps the whole token, so only that became patch 5 (commit `56e5853f7`:
+64.4 → 64.8 in a direct comparison, same output checksum, `MUL_MAT_ID` self-checks 1290/1290).
+
+### Loop-controller shaders with `vec4` reads (tried, not kept)
+
+Same recipe as patches 3 and 4 for both loop-controller shaders. Per logged step 7.53 → 6.75 µs (two launches each),
+self-checks 8/8 for the new and the old path, but the whole model did not move: 65.0 against 65.1 at 196K, and the
+rounding changed. Removed again. The cost of this step is two launches plus the wait between them, not the reads.
+
+### What one layer's attention half consists of (from `GGML_SCHED_DEBUG=2`, layer 2, one token)
+
+About 28 launches: depth mix, a copy of its result, norm with weight, K projection + short convolution, V projection
++ short convolution, Q projection, Q clip, Q rotation matmul, K clip, K rotation matmul, V norm, V rotation matmul,
+two cache stores, bias-table pad, relative projection, its clip, bias-table matmul, sink projection, subtraction,
+attention, V rotation matmul, gate projection, sigmoid, multiply, output projection, short convolution.
+Candidates to merge next: bias table (pad + matmul + subtract, about 8.6 µs today), depth mix with its copy,
+sigmoid with multiply.
