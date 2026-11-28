@@ -27,6 +27,12 @@ stop() {
         kill "$(cat $PIDF)"
         for _ in $(seq 1 30); do kill -0 "$(cat $PIDF)" 2>/dev/null || break; sleep 1; done
     fi
+    # also stop any test server left over from an earlier run on this port (the bracket keeps
+    # the pattern from matching this script's own command line)
+    if pgrep -f "[l]lama-server --host 127.0.0.1 --port $PORT" > /dev/null; then
+        pkill -f "[l]lama-server --host 127.0.0.1 --port $PORT"
+        for _ in $(seq 1 30); do pgrep -f "[l]lama-server --host 127.0.0.1 --port $PORT" > /dev/null || break; sleep 1; done
+    fi
 }
 
 if [ "$1" = "stop" ]; then stop; echo "test server stopped"; exit 0; fi

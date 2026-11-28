@@ -211,3 +211,17 @@ Where a written token's time goes at 103K (AMD part from `GGML_VK_PERF_LOGGER`, 
 - The AMD full-attention kernel moves ~225 MB of 8-bit cache per step in 456 µs: ~490 GB/s, about 86% of the card's 576 GB/s.
 - The NVIDIA card costs ~1.3 ms per layer step against ~0.31 ms on the AMD card; its full-attention layer 5 adds ~5–6 ms per token at 103K.
 - Late in the prompt, reading is 71% attention, 14% experts, 16% everything else.
+
+## 2026-11-28, NVIDIA card: first checks (6 layers on NVIDIA, 32768 context, current best build)
+
+| Check | Read | Write |
+|---|---|---|
+| Normal | 576 | 47.6 |
+| `GGML_CUDA_DISABLE_GRAPHS=1` (recorded launch sequences off) | 573 | 47.5 |
+| `GGML_CUDA_DISABLE_FUSION=1` (merged steps off on the NVIDIA side) | 561 | 46.1 |
+
+While writing, the GTX 1660 SUPER shows 18–19% utilisation, 1530 of 2100 MHz, about 42 W of 125 W, state P2, PCIe gen 3 x4.
+So CUDA graphs make no difference here, the CUDA fusions are worth about 3%, and the card is idle about 80% of the time
+and not at full clock. Not done yet: the long-context test with the full-attention layer kept off the NVIDIA card
+(`-ts 5,44` at 131072 with a 100K prompt), and per-operation timing on the CUDA side.
+Qwen3.8-Flash-Next UD-IQ3_XXS: download complete, all 4 parts match the publisher's SHA-256 checksums; not tested yet.
