@@ -365,7 +365,8 @@ Build notes:
 
 ### 6.3a Project repository (git)
 
-Since 2026-11-28 the project folder on the Mac is a git repository (branch `main`; not yet on GitHub). It holds:
+Since 2026-11-28 the project folder on the Mac is a git repository (branch `main`), uploaded to GitHub as the
+private repository `brolle96/inkling-2-mini-server`. It holds:
 
 - `GUIDE.md` — a mirror of this file. This file on the server stays the one that is edited;
   `scripts/pull-from-server.sh` copies it (and `models.ini`, `run-server`, `build-all.sh`) into the repository.
@@ -376,6 +377,9 @@ Since 2026-11-28 the project folder on the Mac is a git repository (branch `main
   Verified 2026-11-28: the rebuilt tree is identical to `/ai/llama.cpp-fusion` (same git tree hash).
 
 The API key file, model files and the server's address are deliberately not in the repository.
+
+Working routine: edit this guide on the server, run `scripts/pull-from-server.sh` on the Mac, commit and push.
+Experiments that may not work out go on their own git branch.
 
 ### 6.4 Running Inkling on both cards
 
