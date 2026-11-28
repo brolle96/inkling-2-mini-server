@@ -76,8 +76,31 @@ needs a CUDA-only engine).
 
 **4-bit options.** The model's routed experts are stored in native 4-bit (MXFP4), so a 4-bit file is close to the
 original, and every one is 445 to 500 GB. About 330 to 390 GB of that is not the lookup table, five to six times our
-memory. Limit from the SSD (4,300 MiB/s, section 1.5 of `qwen3.8-flash-next-research.md`): **under 1 tok/s**, my
-estimate. Download about 10 to 12 hours each. Disk after the queued downloads: about 900 GB free, room for one.
+memory. Download about 10 to 12 hours each. Disk after the queued downloads: about 900 GB free, room for one.
+
+**Speed correction (same evening).** I first wrote "under 1 tok/s" for these, assuming every expert is used about
+equally. That is wrong for this model. tandem.cpp's `docs/results.md` shows strong reuse: 98.7% cache hits with 87 GiB
+of experts cached. On a PC with our processor (i5-14600KF), a 16 GB card and 64 GB of memory, the IQ2_XS file
+(139 GiB of experts) ran at 7.4 tok/s with plain llama.cpp, 14.2 with tandem.cpp and 10.4 with Strata. Maya-S (178 GB)
+on a 16 GB card + 64 GB: tandem 9.4, Maya 6.0. My new guesses for our 67 GB (not measured): AtomicChat Q2_K
+(200 GB without the lookup table) 3 to 6 tok/s in plain llama.cpp; pqhaz Q6_K (about 296 GB) slower, 2 to 4.
+
+**TokenWing cannot run any DeepSeek V4.1 file today.** Our copy (v0.2.0, 21 Nov, no newer release) knows `deepseek4`
+but not `deepseek41`, the type of every V4.1 Flash 1017 file. Mainline added `deepseek41` in PR #31086
+(25 Oct, 950-line model file, 39 files). The user said not to work on a port (2026-11-28). Plain llama.cpp has its own
+expert cache (`--moe-cache-mib`) and on-demand lookup table.
+
+**pqhaz Q6_K, more facts.** Heretic edit of the 38 attention output tensors (blocks 2 to 39), strength 2.5; experts,
+lookup tables and vision untouched. Refusals 97 to 1 of 100 (JBB, chat), 92 to 1 with thinking; KL 0.136 on harmless
+prompts; no MMLU or coding tests; replies with thinking got longer (median 357 to 1,517 tokens). The GGUF card says
+the files **do not load in upstream llama.cpp**: made with the vcruz305 fork before #31086, and the lookup-table format
+and metadata keys differ (upstream: BF16 table, hash constants in `ple_*`). Converting it again needs the full-size
+weights. Lookup tables are probably parts 2 and 6 (80.6 GB each).
+
+**AtomicChat Q2_K, more facts.** One refusal direction (block 25, strength 2.0) removed from every residual-writing
+weight before quantizing; same tensor types and importance matrix as Unsloth's UD-Q2_K_XL. Part 3 (135 GB) is the
+lookup table. Checked by AtomicChat on mainline master: loads unchanged, same predictions. Run: `--jinja -c 32768`,
+keep memory mapping on; thinking on by default.
 
 | Option | Size | Engine | Notes |
 |---|---|---|---|
