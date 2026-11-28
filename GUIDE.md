@@ -334,7 +334,9 @@ instead of uploading them (faster when host RAM reads beat PCIe uploads).
 | Item | State |
 |---|---|
 | Main server (`run-server`, port 9931, `models.ini`) | Still the original build and presets (Inkling there still writes at ~14 tok/s). One change on 2026-11-28: stable device names, see the note at the top. Backups: `*.bak-2026-11-28-device-names`. |
-| Inkling 2 Mini on a test build, both cards | **Works.** Read 576–920, write 48–68 depending on layout (was 65 / 14). Best so far: `llama.cpp-fusion` (four upstream pieces + our two patches). |
+| Inkling 2 Mini on a test build, both cards | **Works.** With steady clocks: read 585–939, write 60–70 depending on layout (was 65 / 14); with 103K tokens in context 375 / 50.5. Best so far: `llama.cpp-fusion` (four upstream pieces + our two patches). |
+| Full-performance mode | **On at every start** since 2026-11-28 (`ai-perf-mode.service` runs `/ai/models/perf-mode on`). Stops the AMD card's clock flipping (48 vs 62 tok/s). See §6.4a. |
+| Inkling native-format file | Downloaded: `/ai/models/Inkling-2-Mini-NVFP4.gguf` (17.63 GB, checksum verified 2026-11-28). Not tested yet; kept to compare quality later. |
 | Goal | Custom software for this machine for maximum speed. Realistic target on the RX 6950 XT: ~90–115 write, ~1,800–2,200 read (analysis, not yet reached). |
 | Baseline rule | Inkling 2 Mini is the minimum coding quality. Weaker models and 3-bit Inkling files are out. |
 | Qwen3.8-Flash-Next | Downloaded to `/ai/models/Qwen3.8-Flash-Next-UD-IQ3_XXS/` (83.6 GB, 4 parts, all SHA-256 checksums verified 2026-11-28). Not tested yet. |
@@ -411,6 +413,46 @@ Example (fixed build, 4 layers on NVIDIA, 131K context):
   --device CUDA0,Vulkan0 -ts 4,45 -ngl all --split-mode layer -c 131072 \
   -ctk q8_0 -ctv q8_0 -fa on --load-mode none -t 6 -tb 20 -b 512 -ub 512 --jinja --parallel 1
 ```
+
+### 6.4a Full-performance mode (`/ai/models/perf-mode`), added 2026-11-28
+
+Power saving was costing speed, at random. The owner's rule for this box: power and heat do not matter, only
+performance. One command switches all power saving off until the next restart:
+
+```bash
+/ai/models/perf-mode on
+```
+
+```bash
+/ai/models/perf-mode status
+```
+
+```bash
+/ai/models/perf-mode off
+```
+
+What it sets, and what each part is worth (measured, `bench/results.md`):
+
+| Part | Setting | Effect |
+|---|---|---|
+| AMD card clock | `power_dpm_force_performance_level = manual`, top step written to `pp_dpm_sclk` | **The big one.** On `auto` the card runs the same work at either ~1,380 MHz or ~2,200 MHz, at random, and Inkling writes at 48 or at 62 tok/s. With this it is always the fast one (14 of 14 runs at 61.4–62.0). The level `high` does **not** hold the clock. |
+| AMD card sleep | `power/control = on` | The card no longer switches off after 5 s without work, so no wake-up delay on the first request, and the clock setting is not lost. |
+| NVIDIA clock | `nvidia-smi -pm 1`, `nvidia-smi -lgc 2100,2100` | About +2.5% write (60.8 → 62.3). The card then runs at ~1,900 MHz instead of dropping to 1,530. |
+| Processor | governor `performance` | No measurable gain (62.0 vs 61.9); set anyway. |
+
+**It is switched on at every start of the server** by the boot service `ai-perf-mode.service`
+(`/etc/systemd/system/`, a copy is in the project folder under `server/`), enabled 2026-11-28 with the owner's OK.
+Tested 2026-11-28 by starting it by hand: it works with SELinux enforcing. A real restart of the computer has not been tried yet; if the card drivers are not ready at boot it tries again every 5 s.
+
+```bash
+systemctl status ai-perf-mode
+```
+
+`systemctl stop ai-perf-mode` gives normal power saving until the next restart; `systemctl disable ai-perf-mode`
+stops it coming on at boot. This applies to **every** model that uses the AMD card through Vulkan, not only Inkling.
+
+Tools that found this: `bench/probe_runs.py` (state of both cards and the processor per test run) and
+`bench/timeline.py` (the same, second by second, during one long generation).
 
 ### 6.5 Measured results (fixed prompt of 2,330 tokens, 256 tokens written, temperature 0)
 
@@ -507,6 +549,42 @@ one `MULTI_ADD`. Launches per token: ~2,600 → ~2,250. Self-check: TOPK_MOE 694
 With this build the written text is again identical to the unfused Vulkan build's (the same near-tie falls the other
 way).
 
+#### Steady-clock re-measurement (2026-11-28 evening, `perf-mode on`)
+
+All earlier tables in this section were measured while the AMD card's clock was flipping (§6.4a), so each old
+number may come from the slow or the fast mode. These are the numbers to use from now on. Build `llama.cpp-fusion`,
+three runs each, the runs now agree within 0.3 tok/s.
+
+| Setup | Old: read / write | Steady: read / write | Memory after load (NVIDIA / AMD, MiB) |
+|---|---|---|---|
+| AMD alone, 8K | 920 / 67.5 | **939 / 69.5** | 4 / 15,844 |
+| 2 layers on NVIDIA (`-ts 2,47`), 32K | 755 / 64.0 | **777 / 65.8** | 1,350 / 15,166 |
+| 4 layers on NVIDIA (`-ts 4,45`), 131K | 659 / 61.5 | **670 / 63.1** | 2,506 / 15,928 |
+| 5 layers on NVIDIA (`-ts 5,44`), 131K | new | **626 / 62.0** | 3,084 / 15,349 |
+| 6 layers on NVIDIA (`-ts 6,43`), 131K | new | **585 / 60.4** | 4,822 / 14,498 |
+| 6 layers on NVIDIA (`-ts 6,43`), 196K | 576 / 48.1 | **584 / 60.4** | 5,408 / 15,642 |
+
+With a prompt of 103,065 tokens loaded (context 131072, 200 tokens written):
+
+| Layout | Read / write |
+|---|---|
+| `-ts 5,44` (no full-attention layer on the NVIDIA card) | **375 / 50.5** |
+| `-ts 6,43` (full-attention layer 5 on the NVIDIA card) | **336 / 43.7** |
+
+What this changes:
+
+- **196K context now writes at 60.4 tok/s** on the standard test (`-ts 6,43`, three runs 60.3–60.6). That is the
+  owner's goal of 2026-11-28 (196K context and 60 tok/s), reached with very little room to spare.
+- Speed still falls as the context fills: with 103K tokens loaded, 50.5 (five layers on NVIDIA) or 43.7 (six).
+  Keeping the full-attention layer 5 off the NVIDIA card is worth +16% write and +11% read there.
+- **The NVIDIA card is a much smaller brake than it looked.** At short context each layer on it costs only about
+  0.35 ms per token (69.5 → 60.4 tok/s for six layers). The earlier figure of 1.3 ms per layer was mostly the AMD
+  card's slow mode.
+- Work is cut into exactly three pieces per token (processor lookup, NVIDIA, AMD): no detours
+  (`GGML_SCHED_DEBUG=1 -v`).
+- NVIDIA clock lock: +2.5%. `GGML_CUDA_DISABLE_GRAPHS` / `..._FUSION`: see the NVIDIA checks in `bench/results.md`
+  (measured before the clock fix).
+
 ### 6.6 Draft model (speculative decoding)
 
 - File: `/ai/models/dspark-Inkling-2-Mini-Q8_0.gguf` (0.5 GB, from `unsloth/Inkling-2-Mini-GGUF`, folder
@@ -579,6 +657,21 @@ way).
   (C + Vulkan, claims both our models), RedStrata (ROCm, RX 6800: 1467 read / 66.8 write with a Q4_0 file).* None is a
   drop-in for an AMD + NVIDIA pair.
 - tandem.cpp (ROCm/CUDA only, one large patch on an October llama.cpp): relevant for Qwen3.8-Flash-Next, not for Inkling.
+- TokenWing (`runmyai/tokenwing`, MIT, a llama.cpp fork, first release 18 Nov 2026):* keeps the experts of a
+  mixture-of-experts model on the NVMe drive, guesses which ones the next layers need, loads those early and caches
+  the busy ones in RAM and VRAM ("expert streaming"). It is for models **bigger than RAM + VRAM**. Not useful for
+  Inkling 2 Mini here: the model already fits in VRAM; its Inkling support is three unmerged pull requests (#61,
+  #63, #64) tied to another file format ("WV") with CUDA kernels for RTX 30-series and newer only; its GPU expert
+  cache is reported not to work on Vulkan.* Its own streaming numbers for Inkling are ~20 write.* Possible later use:
+  a model bigger than 68 GB (Qwen3.8-Flash-Next, 84 GB file) through its ROCm package, expected 10–20 write
+  (an independent test on 2x RTX 3060 got 6.5–17).* It sends one usage record per day and checks for updates unless
+  `TOKENWING_NO_STATS=1` and `TOKENWING_NO_UPDATE_CHECK=1` are set.* Ideas worth keeping for our own engine: run a
+  whole prompt through one layer at a time; let the card write the chosen expert numbers straight into shared host
+  memory; a tool that counts which experts are used most.
+- Checked here after the TokenWing report: our Inkling file has **no built-in draft head** (no MTP tensors among
+  its tensor names), so the separate DSpark file stays the only draft option.
+- Upstream PR #33058 (split looped models by the layers that hold weights) is still open. It does not help this
+  box: the best layout already has no full-attention layer on the NVIDIA card (see §6.5).
 - Driver side: no newer Mesa feature helps compute on this card; a software stand-in for cooperative matrix would be
   far slower; AMDVLK is discontinued.
 - Other models at or above the Inkling coding baseline that fit here: only Qwen3.8-27B (already on disk, equal on
@@ -591,9 +684,17 @@ way).
 - **Card numbering changes between boots.** After a power-off and start on 2026-11-28 15:12 the two Vulkan
   devices swapped numbers and `/sys/class/drm/card0` / `card1` swapped too. Fixed by `VK_DRIVER_FILES` (see the
   note at the top); scripts find the AMD card's status files by vendor id `0x1002`, not by card number.
+- **The AMD card's clock flips between a slow and a fast mode on `auto`** (48 vs 62 tok/s for the same work).
+  Every measurement made before 2026-11-28 evening can come from either mode, so small differences between old
+  results mean nothing. Run `/ai/models/perf-mode on` before measuring or working (§6.4a).
+- Reading the AMD card's settings files (`pp_dpm_sclk`, `power_dpm_force_performance_level`, ...) while the card
+  is asleep fails with "Device or resource busy"; they are readable while it works or with `perf-mode on`.
+- A Python script started from another script buffers its output when it writes to a pipe; use `python3 -u`
+  when the timing of its lines matters (this produced one wrong table during the clock hunt).
 - The AMD card runtime-suspends 5 s after last use (`power/control = auto`). Its VRAM contents are then moved into
   system RAM and moved back on the next request: slow first response after a pause. `mem_info_vram_used` shows ~16 MiB
-  while suspended. Fix when wanted: `amdgpu.runpm=0` or a udev rule setting `power/control=on` (higher idle power).
+  while suspended. `perf-mode on` keeps it awake until the next restart; permanent fix: `amdgpu.runpm=0` or a udev rule setting
+  `power/control=on`.
 - `RADV_PERFTEST=nogttspill` makes an over-full preset fail instead of silently overflowing into system RAM.
 - This build has no `--mlock`; use `--load-mode mlock`.
 - Never run `pkill -f <script name>` over SSH: it also kills the shell running it. Use `pkill -x curl` or a
@@ -612,9 +713,13 @@ way).
    selection via upstream PR #32957 (64.8 → 67.5). Next: write further fused steps for Vulkan (attention-prep chain:
    norm + weight, relative-bias table, sink, KV rotation and store; grouped attention matmuls; residual adds),
    each with a `test-backend-ops` case and an identical-output check (target 70–100 write).
-2a. High-context work (new, from the long-context profile): keep full-attention layers off the NVIDIA card
-    (needs placement by physical layer: upstream PR #33058 or our own map), profile and speed up the NVIDIA
-    card's 6 layers (CUDA side), and shrink the AMD card's working buffers so fewer layers need the NVIDIA card.
+2a. High-context work. **Done 2026-11-28:** steady clocks (§6.4a), split check, clock lock, and the
+    comparison with and without the full-attention layer on the NVIDIA card (§6.5, last block). Still open:
+    shrink the AMD card's working buffers so more context fits with five or fewer layers on the NVIDIA card;
+    use the NVIDIA card's free memory in the `-ts 5,44` layout (about 2.6 GB, for example for the draft model);
+    patch the CUDA full-attention kernel only if a layout with layer 5 on the NVIDIA card is still wanted.
+2b. Repeat the important earlier comparisons with steady clocks (Vulkan against ROCm, draft model on/off,
+    each of our patches): the old results were measured while the clock was flipping.
 3. Write an integer-dot NVFP4 shader for prompt reading (target up to ~2x read).
 4. Test Qwen3.8-Flash-Next when the download completes (stock llama.cpp first; expected 15–25 write).
 5. Decide whether to test an existing ROCm engine on the AMD card as a rival to beat.

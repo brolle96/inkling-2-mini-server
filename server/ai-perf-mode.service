@@ -1,0 +1,27 @@
+# Switches full-performance mode on at every start of the AI server.
+# Installed on the server as /etc/systemd/system/ai-perf-mode.service
+#
+#   systemctl status ai-perf-mode     is it on, and what did it print
+#   systemctl stop ai-perf-mode       back to normal power saving (until the next restart)
+#   systemctl start ai-perf-mode      on again
+#   systemctl disable ai-perf-mode    do not switch it on at boot any more
+#
+# The script is started through bash so that it also runs with SELinux enforcing.
+# If the card drivers are not ready yet at boot, the script fails and is tried again every 5 s.
+
+[Unit]
+Description=AI server full-performance mode (hold GPU clocks, no power saving)
+RequiresMountsFor=/ai/models
+StartLimitIntervalSec=180
+StartLimitBurst=24
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/bash /ai/models/perf-mode on
+ExecStop=/usr/bin/bash /ai/models/perf-mode off
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

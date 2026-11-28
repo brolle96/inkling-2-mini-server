@@ -303,3 +303,33 @@ The lock is worth about 2.5%. An earlier reading of "+16% from the clock lock" w
 Every result above was measured with the AMD card on `auto`, so each one may come from the slow, the middle or the
 fast mode. Comparisons of a few percent between builds or layouts are not reliable; the big steps (14 → 41 → 67)
 are. From here on `server/perf-mode.sh on` (installed as `/ai/models/perf-mode`) is switched on before measuring.
+
+## 2026-11-28 evening, steady-clock re-measurement (`perf-mode on`)
+
+Build `/ai/llama.cpp-fusion`, `bench/bench.py --runs 3` (2,330-token prompt, 256 tokens written). AMD card on manual
+top clock step and kept awake, NVIDIA `-lgc 2100,2100`, processor governor `performance`. Runs agree within 0.3 tok/s.
+
+| Setup | Read | Write (3 runs) | NVIDIA / AMD memory after load, MiB |
+|---|---|---|---|
+| AMD alone (`--device Vulkan0 -ts 1`), 8K | 939.1 | 69.5 (69.5, 69.4, 69.6) | 4 / 15,844 (+521 overflow) |
+| `-ts 2,47`, 32K | 777.0 | 65.8 (65.6, 65.8, 65.8) | 1,350 / 15,166 |
+| `-ts 4,45`, 131K | 669.6 | 63.1 (63.1, 63.1, 63.2) | 2,506 / 15,928 |
+| `-ts 5,44`, 131K | 626.4 | 62.0 (62.0, 62.1, 62.0) | 3,084 / 15,349 |
+| `-ts 6,43`, 131K | 585.3 | 60.4 (60.4, 60.3, 60.4) | 4,822 / 14,498 |
+| `-ts 6,43`, 196K | 584.2 | 60.4 (60.6, 60.3, 60.4) | 5,408 / 15,642 |
+
+Prompt of 103,065 tokens (`--runs 1 --gen 200 --funcs 1700`), context 131072:
+
+| Layout | Read | Write | Memory after the run, MiB |
+|---|---|---|---|
+| `-ts 5,44` | 374.6 | 50.5 | NVIDIA 3,100 / AMD 15,825 (+135 overflow) |
+| `-ts 6,43` | 336.3 | 43.7 | NVIDIA 4,836 / AMD 14,972 (+130 overflow) |
+
+Cost of the NVIDIA card at short context: 69.5 → 65.8 → 63.1 → 62.0 → 60.4 tok/s for 0, 2, 4, 5, 6 layers, that is
+14.39 → 15.20 → 15.85 → 16.13 → 16.56 ms per token, about 0.36 ms per layer moved from the AMD card to the NVIDIA card.
+
+Layer sizes in the model file (`bench/tensor_sizes.py`): layers 0–19 take 575–585 MiB each (547 MiB of it NVFP4
+experts), layers 20–23 take 818 MiB each, `output.weight` 469 MiB (Q8_0, 2304 x 201,024), `token_embd.weight` 469 MiB.
+
+Boot service `ai-perf-mode.service`: installed and enabled; started by hand it exits with status 0 under SELinux
+enforcing, no denials logged. Not yet tested through a real restart.

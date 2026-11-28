@@ -1,6 +1,7 @@
 #!/bin/bash
 # Full-performance mode for the AI server: no power saving on the two cards or the processor.
-# The settings last until the next restart of the computer.
+# The settings themselves are lost at a restart of the computer; the boot service
+# ai-perf-mode.service (server/ai-perf-mode.service) switches them on again at every start.
 #
 #   perf-mode on       hold everything at full speed
 #   perf-mode off      back to the normal power-saving behaviour
@@ -27,6 +28,8 @@ status() {
 
 case "$1" in
 on)
+    # At boot the card drivers may not be ready yet: fail, and let the boot service try again.
+    [ -n "$AMD" ] || { echo "AMD card not found yet"; exit 1; }
     for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > "$g"; done
     echo on > "$AMD/power/control"
     # the card may be asleep: wait until its settings can be read again
@@ -34,9 +37,9 @@ on)
     echo manual > "$AMD/power_dpm_force_performance_level"
     TOP=$(tail -1 "$AMD/pp_dpm_sclk" | cut -d: -f1)
     echo "$TOP" > "$AMD/pp_dpm_sclk"
-    nvidia-smi -pm 1 > /dev/null
-    nvidia-smi -lgc "$NV_CLOCK" > /dev/null
-    echo "full-performance mode is ON (until the next restart)"
+    nvidia-smi -pm 1 > /dev/null && nvidia-smi -lgc "$NV_CLOCK" > /dev/null || { echo "NVIDIA card not ready yet"; exit 1; }
+    [ "$(cat "$AMD/power_dpm_force_performance_level" 2>/dev/null)" = manual ] || { echo "AMD card did not take the setting"; exit 1; }
+    echo "full-performance mode is ON"
     status
     ;;
 off)
