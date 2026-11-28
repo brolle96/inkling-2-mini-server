@@ -36,9 +36,12 @@ size 6,144; tokenizer type `qwen35`; chat template of 9,993 characters with imag
 ### 1.2 What our llama.cpp does with it (source of commit `8e23278c7`, not run)
 
 - The model code is there: `src/models/qwen4exp.cpp`.
-- **The lookup table is read row by row.** It is created with `TENSOR_READ_LAZY`: memory-mapped even when the load
-  mode is not `mmap`, never locked in memory, and the rows a prompt needs are fetched ahead. A split file that holds
-  only this tensor is a known special case in the loader. So it will not be loaded whole.
+- **The lookup table can be read row by row, but only with the right flags.** It is marked for on-demand reading
+  (`TENSOR_READ_LAZY`): never locked in memory, and the rows a prompt needs are fetched ahead. The flag is
+  `-lzm, --lazy-mode` with the default `auto`: on for tensors over 4 GiB. But `auto` switches itself **off** when
+  the model is not memory-mapped and one of the devices does not support memory mapping. Then the whole 27 GiB
+  table is loaded into memory. A user hit exactly this (issue 29932). So always pass **`--load-mode mmap -lzm on`**
+  for this model, and never `--load-mode none` (which `bench/start-test.sh` uses for Inkling).
 - **The AMD card's Vulkan code accepts every weight format in the file** for the normal and the expert matrix steps
   (IQ2_S, IQ3_XXS, IQ4_XS, IQ4_NL, Q2_0, Q6_K, Q8_0, BF16, F32). The NVIDIA (CUDA) code does too.
 - The special steps of this model (position indexer, top-k, hyper connections, state-block convolution, cumulative
@@ -207,6 +210,34 @@ Sources: docs.harborframework.com (quick start, run-a-job), vercel.com/docs/ai-g
 aider.chat/docs/leaderboards, hal.cs.princeton.edu/swebench_verified_mini, mini-swe-agent.com,
 arxiv.org/html/2602.07150v2 (run-to-run variation).
 
+### 2.3 State of llama.cpp support
+
+Short answer: **our llama.cpp (commit `8e23278c7`) should load and run the model. No update is needed first.** The
+AMD card through Vulkan looks like the safest path. The NVIDIA card and ROCm both have open bug reports.
+
+- Support was added by pull 27742 (merged 27 August 2026), with many fixes since. Nothing for this model was merged
+  after our commit. Open pulls to watch: 33190 (type checks, tested with this model), 33007 (draft, sparse
+  attention), 33232 and 33234 (Vulkan fixes).
+- **NVIDIA card risk.** Our GTX 1660 SUPER is of the "Turing" generation. Two open reports for this model on that
+  generation: an error at load on a Quadro RTX 6000 with CUDA 13.4/13.5 (issue 32340, Windows), and a `TOP_K
+  failed` crash on RTX 2080 Ti cards that can take days to appear (issue 32736). No fix for either.
+- **ROCm risk.** Two reports of a hang at load with memory mapping or `--cpu-moe` on newer AMD cards (issues 29149
+  and 29894), both closed without a fix. One open crash with a 4-bit context cache and a large expert cache (32639).
+- **Vulkan.** No bug report for our card generation with this model. One report of "/" spam on a newer card came
+  from an experimental driver switch (`RADV_EXPERIMENTAL=transfer_queue`): do not set it.
+- **Two different cards in one process:** no report for this model. A fix for the expert cache with experts chosen
+  on another backend (pull 33133) is already in our build.
+- **Weight formats on Vulkan:** llama.cpp's own test table lists every format in our file as supported for the
+  matrix steps and for row lookups. This agrees with what I read in the source (section 1.2).
+- **Lookup table:** it is pinned to the processor side; trying to place it on a card aborts (issue 29932). A
+  reviewer estimated that about 6 GB of it ends up in the system's file cache during use, where it competes with
+  the experts for memory. See the flags in section 1.2.
+- The publisher and Unsloth give no start command for machines where the model does not fit on the cards.
+  Unsloth's notes on system memory contradict each other ("works on 32GB" and "at least 75 GB").
+
+Sources: github.com/ggml-org/llama.cpp pulls 27742, 29599, 29887, 33133, 33190 and issues 29932, 30768, 29149,
+29894, 32340, 32736, 32639; docs/ops/Vulkan.csv; unsloth.ai/docs/models/qwen3.8-next.
+
 ### 2.4 Where to put the experts, and the speed to expect
 
 Short answer: **put whole layers of experts on the cards with `--n-cpu-moe N`, keep the other experts in system
@@ -351,8 +382,51 @@ Sources: github.com/ewhacc/tandem.cpp (and issue 3), itlab.cl/en/llama-cpp-b1219
 github.com/JustVugg/colibri, github.com/runmyai/tokenwing, github.com/Niko1221/Strata,
 github.com/ggml-org/llama.cpp/pull/27742 (model support), pull/30966 (expert cache).
 
-Still running: the agents for the coding test, llama.cpp support, expert placement and speed, and the chat template.
+## 3. Summary and plan
 
-## 3. Plan for the first test
+### 3.1 The research questions, answered
 
-Not written yet. It follows from sections 1 and 2.
+| Question | Answer | How sure |
+|---|---|---|
+| Is the 3-bit file good enough for coding? | Not known. About even with Inkling 2 Mini, with warning signs (2.1, 2.5). Only a test at home can tell. | Low |
+| Which coding test? | Aider Polyglot through Harbor with OpenCode: 100 tasks, 10 to 17 hours for the slow model (2.2). | Medium; the recipe is untested |
+| Does our llama.cpp support the model? | Yes, no update needed. Safest on the AMD card with Vulkan (2.3). | Medium to high |
+| Is the lookup table read from disk on demand? | Yes, with `--load-mode mmap -lzm on`. Without them it can be loaded whole (1.2). | High (read in the source) |
+| Where to put the experts? | Whole layers on the cards, the rest in system memory, no expert cache (2.4). | Medium |
+| Is this file's format slow on the processor? | No measurement found. We have to measure it. | Unknown |
+| How much memory does context cost? | About 0.9 GiB per 65K tokens (2.4). | Medium to high |
+| Do tool calls and thinking work? | Settings are known and all flags exist in our build (2.5). | Medium |
+| Is another engine better? | Only tandem.cpp is worth a test, after the stock baseline (2.6). | Medium |
+
+### 3.2 What to expect
+
+- Writing: about 12 to 24 tok/s with stock llama.cpp. tandem.cpp may be up to twice as fast (its author's numbers,
+  on NVIDIA cards).
+- Reading prompts: about 50 to 200 tok/s.
+- For comparison, Inkling 2 Mini on this machine: 64 tok/s writing and about 590 reading at 196K context.
+- So this model will be three to five times slower. It is only worth using if it codes clearly better than Inkling.
+
+### 3.3 First test (about one hour; the Inkling server must be stopped for it)
+
+1. **Load on the AMD card alone**, small context, automatic placement, no expert cache:
+   `--device Vulkan0 -ngl all -c 8192 --load-mode mmap -lzm on --parallel 1 --jinja -t 6 -tb 20 -ub 512`.
+   Read the log: where the layers and experts went, memory on the card, system memory (`free -g`), and whether any
+   step runs on the processor that should not. Then measure reading and writing with `bench/bench.py`.
+2. **Check that the output is sane**: a few prompts with the publisher's sampling and medium thinking, and one tool
+   call. Watch for the word-repeating fault reported for this file.
+3. **Add the NVIDIA card** (`CUDA0,Vulkan0` and `Vulkan0,CUDA0`). Watch for the load error reported on its
+   generation. Measure again.
+4. **Tune**: number of expert layers on the cards (`--n-cpu-moe`), threads, 8-bit context cache at 65K and 131K.
+   Note the real free memory: it decides whether a bigger file can fit.
+5. **Quick coding check** with 5 tasks, once the setup of section 2.2 is installed.
+
+Not in the first test: the expert cache, ROCm, tandem.cpp, the long coding run.
+
+### 3.4 Decisions for the owner
+
+1. When the Inkling server may be stopped for the first test.
+2. A bigger file, after the first test has shown the real memory margin. Candidates: Unsloth UD-Q3_K_XL (89.5 GB,
+   needs about 5,600 MiB more memory than our file, small margin) and ISTA-DASLab IQ3_S (83.6 GB, same size as
+   ours, another method, liked by users). Each is a download of about two hours.
+3. Installing the coding test (Harbor and a container tool) on the Mac or on the server.
+4. Building tandem.cpp with ROCm as a rival, after the stock baseline.
