@@ -17,13 +17,23 @@
 #   KV       type of the context cache, for example q8_0 (default: not set, llama.cpp's own default)
 #   PLE      another lookup table file for --ple, for example the 8-bit one (default: the file's own table)
 #   WAIT     seconds to wait for the load (default 900)
+#   NGL      value for -ngl (default: not set, so llama.cpp's automatic fit places the layers and experts;
+#            with -ngl set by hand the fit is skipped and everything goes to the card)
+#   MEMMAX   memory limit of the test server in MiB (default: all system memory minus 3 GiB)
+#
+# Two safety limits, added after a load took all system memory on 2026-11-28 and the kernel killed processes:
+#   - RADV_PERFTEST=nogttspill: the AMD card may not overflow into system memory; an over-full load fails at once.
+#   - the server runs in its own systemd scope with a memory limit and no swap, so only it is stopped if memory
+#     runs out.
 # Other variables given on the same line reach the server too, for example GGML_VK_PERF_LOGGER=1.
 
 BIN=${BIN:-/ai/llama.cpp/build-cuda-vulkan/bin/llama-server}
 MODEL=${MODEL:-/ai/models/Qwen3.8-Flash-Next-UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf}
 # Show Vulkan only the AMD card's driver, so the AMD card is always Vulkan0 and the NVIDIA card only CUDA0.
 export VK_DRIVER_FILES=${VK_DRIVER_FILES-/usr/share/vulkan/icd.d/radeon_icd.x86_64.json}
+export RADV_PERFTEST=${RADV_PERFTEST-nogttspill}
 DEVICES=${DEVICES:-Vulkan0}
+MEMMAX=${MEMMAX:-$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) / 1024 - 3072 ))}
 THREADS=${THREADS:-6}
 WAIT=${WAIT:-900}
 AMD_SYS=$(for c in /sys/class/drm/card?/device; do [ "$(cat "$c/vendor" 2>/dev/null)" = 0x1002 ] && echo "$c"; done | head -1)
@@ -65,13 +75,17 @@ fi
 OPT=()
 if [ -n "${KV:-}" ]; then OPT+=(-ctk "$KV" -ctv "$KV"); fi
 if [ -n "${PLE:-}" ]; then OPT+=(--ple "$PLE"); fi
+if [ -n "${NGL:-}" ]; then OPT+=(-ngl "$NGL"); fi
 
 T0=$(date +%s)
-setsid nohup "$BIN" --host 127.0.0.1 --port $PORT -m "$MODEL" --alias test-model \
-    --device "$DEVICES" -ngl all -c "$CTX" --load-mode mmap -lzm on \
+setsid nohup systemd-run --scope -q -p MemoryMax=${MEMMAX}M -p MemorySwapMax=0 -- \
+    "$BIN" --host 127.0.0.1 --port $PORT -m "$MODEL" --alias test-model \
+    --device "$DEVICES" -c "$CTX" --load-mode mmap -lzm on \
     -t "$THREADS" -tb 20 -ub 512 --jinja --parallel 1 --reasoning-format deepseek \
     "${OPT[@]}" "$@" > $LOG 2>&1 < /dev/null &
 echo $! > $PIDF
+# if the whole system still runs out of memory, the test server is the first to go
+echo 900 > /proc/$(cat $PIDF)/oom_score_adj 2>/dev/null
 
 STATE=starting
 for _ in $(seq 1 $(( WAIT / 2 ))); do

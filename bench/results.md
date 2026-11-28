@@ -596,3 +596,45 @@ the drive (O_DIRECT, the file cache is not used), 3 seconds per case. The Inklin
 So an engine that reads whole experts with 4 or more readers gets about 4,300 MiB/s, roughly 2,200 experts per
 second. A program that waits on single small reads gets 700 MiB/s per thread. One lookup-table row costs about
 0.1 ms. Not measured: a long run (the drive may slow down when hot), and the speed while the processor is busy.
+
+## 2026-11-28 19:25 to 19:50, Qwen3.8-Flash-Next first tests (3-bit file, plain llama.cpp `8e23278c7`)
+
+Started with `bench/start-qwen.sh` (memory-mapped, lookup table on demand, 8K context). The 4-bit download was
+running during all tests, so small differences mean nothing. Full-performance mode on.
+
+First try failed: with `-ngl all` the automatic fit is skipped, the whole model went to the AMD card, system memory
+ran out and the kernel killed the test server. The script now leaves `-ngl` unset, forbids overflow from the card
+(`RADV_PERFTEST=nogttspill`) and runs the server in a systemd scope with a memory limit.
+
+Automatic fit on the AMD card alone: experts of 10 layers on the card, 38 layers' experts in system memory
+(about 37.5 GB), card 15,149 MiB used. Load time 20 to 35 s.
+
+| Setup (AMD card alone unless noted, 6 threads unless noted) | Read | Write |
+|---|---|---|
+| Automatic fit, prompt of 2,386 tokens | 110.8 | **21.3** |
+| Automatic fit, short prompt (272 tokens; used for all rows below) | 47 to 67 | 20.4 to 21.4 |
+| 4 threads | 42 | 17.5 |
+| 8 threads | 48 | 18.4 |
+| 12 threads | 43 | 18.9 |
+| 14 threads | 38 | 18.9 |
+| 20 threads | 34 | 16.5 |
+| Card margin 300 MiB instead of 1,024 (`-fitt 300`) | 40 | 19.8 |
+| Both cards, AMD first (`Vulkan0,CUDA0`) | 38 | 18.4 |
+| Both cards, NVIDIA first (`CUDA0,Vulkan0`): 14 layers' experts on cards | 27 | 20.4 |
+| `--load-mode none` | did not load: the card ran out of memory | |
+| **All experts in memory + 9.5 GB card cache, misses on the processor** (`-cmoe --moe-cache-mib 9500 --moe-cache-cpu-share 1`) | 62 | **25.1** (18.4 in the first run, cold cache) |
+| Same cache, misses uploaded (`--moe-cache-cpu-share 0`) | 50 | 15.8 to 16.2 |
+| Automatic fit + 4 GB cache, misses on the processor | 61 | 20.7 to 21.0 |
+
+Where the time goes (automatic fit, about 47 ms per token):
+
+- Steps on the card: about 16 ms per token in about 2,600 launches (measured with `GGML_VK_PERF_LOGGER`, which adds
+  some overhead): other matmuls 9.3 ms, small steps 5.3 ms, output head 1.0 ms, expert matmuls 0.7 ms.
+- One layer's experts on the card cost about 0.07 ms. One layer's experts on the processor cost about 0.8 ms
+  (calculation plus two hand-overs). The 38 processor layers are about two thirds of the token time.
+- While writing, the worker threads are about 44% busy, the card about 50% busy, the disk reads about 10 MiB/s
+  (lookup-table rows). So the limit is the hand-over between card and processor, not either one alone.
+- The NVIDIA card loaded and ran this model without the errors reported for its generation.
+
+Not done: per-step profile of the processor side, 65K and 131K context, long prompts, chat-style test, the 8-bit
+lookup table, TokenWing (built and file repacked, not run), the 4-bit file.
