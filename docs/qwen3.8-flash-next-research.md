@@ -101,9 +101,13 @@ fit. With about 60,000 MiB of weights in memory (cards and system memory togethe
 
 The limit only counts the reading. The calculating takes time too (stock llama.cpp: 12 to 24 tok/s when everything
 is in memory). An engine that reads ahead while the cards work can come close to the lower of the two numbers. A
-program that stops and waits for each read adds the two times. So for the 4-bit file my estimate is 7 to 12 tok/s
-with a streaming engine and 3 to 5 with plain memory mapping. For UD-IQ4_XS the disk hardly matters: a few percent
+program that stops and waits for each read adds the two times. For UD-IQ4_XS the disk hardly matters: a few percent
 on disk costs little even with plain llama.cpp.
+
+**Correction after the report in section 2.7:** the table above assumes that every expert is used equally often.
+That is too pessimistic. Measurements by others show that about a quarter of the experts cover 58 to 70% of all
+picks. An engine that keeps the most-used experts in memory reads much less from the disk than the table says, so
+the disk limit for the 4-bit file is well above 12 tok/s. The measured numbers in section 2.7 are the better guide.
 
 ### 1.4 State of the server (2026-11-28 18:20)
 
@@ -405,6 +409,66 @@ These reports put the expected writing speed higher than the hand-over note's 10
 Sources: github.com/ewhacc/tandem.cpp (and issue 3), itlab.cl/en/llama-cpp-b12191-vs-tandem-cpp-expert-cache-amd,
 github.com/JustVugg/colibri, github.com/runmyai/tokenwing, github.com/Niko1221/Strata,
 github.com/ggml-org/llama.cpp/pull/27742 (model support), pull/30966 (expert cache).
+
+### 2.7 Streaming engines against plain llama.cpp when the model does not fit (second round, 18:40)
+
+Short answer: **when part of the model is on the SSD, the streaming engines were measured about two to three and a
+half times faster than plain llama.cpp for writing, and about ten times faster for reading prompts.** All numbers
+are from other people's machines, mostly with NVIDIA cards.
+
+Same machine, same file (tandem.cpp's own benchmark page): RTX 5070 Ti 16 GB, 32 GB of system memory, the 83.6 GB
+IQ3_S file.
+
+| Engine | Write, tok/s |
+|---|---|
+| Plain llama.cpp, automatic fit | 14.9 |
+| Strata | 30.3 |
+| tandem.cpp | 34.3 (a later build: 50.9 to 52.4) |
+
+More measured points:
+
+- tandem.cpp, same card with 64 GB of system memory: 74 to 76 tok/s with IQ3_S, and 46 to 50 with an IQ4_XS file
+  (97.7 GB). So going from 64 to 32 GB of system memory cost tandem about a third of its speed, and Strata about
+  two thirds (87 down to 30 to 35).
+- Plain llama.cpp with a 106.6 GB file of what is almost surely this model (issue 29130; 32 GB of system memory,
+  12 GB card, PCIe 4.0 SSD): 11.7 tok/s writing and 35 reading. It read only about 1.1 GB/s from the disk through
+  memory mapping. A patch with direct reads got 4.1 to 4.9 GB/s and 14.4 writing / 117 to 140 reading; the patch
+  was not merged. This fits our own SSD measurement (section 1.5).
+- colibri: a 68 GB 2-bit file on 62 GB of system memory and a 24 GB card: 51.4 writing, 217 reading.
+- TokenWing publishes no speeds at all.
+
+Why they are faster:
+
+- **Hot experts.** In colibri's measurements for this model, 26% of the experts cover 70% of the picks (57.7% in a
+  separate session). Keeping those in memory removes most disk reads.
+- **Reading ahead.** No number for this model. For another model with 512 experts, TokenWing predicted 75.7% of
+  the chosen experts one layer ahead and 61.1% three layers ahead.
+- **Prompt reading.** The trick is to pass the whole prompt through one layer at a time, so each expert is read
+  once. tandem read a 15,700-token prompt in 51 to 54 seconds (about 300 tok/s) with 32 GB of system memory.
+
+Tuning that was measured: direct reads (O_DIRECT) +65% on one machine but "can hurt" on others; a second SSD +37.5%
+in colibri. tandem advises `--cache-ram 0`. Nothing measured was found for read-ahead, swap or huge pages.
+
+DeepSeek V4.1 Flash 1017:
+
+- 552B parameters plus 196B of lookup tables; 16B are active per written token (Qwen3.8-Flash-Next: 6B).
+- Unsloth's files: 233 GB is a **1-bit** file. 2-bit is 300 to 335 GB, 3-bit 395 GB, 4-bit 501 GB.
+- Closest measured run (tandem's page; our processor, 16 GB card, 64 GB of system memory, a 2-bit file): tandem
+  10.4 to 14.2 tok/s, plain llama.cpp 7.4, Strata 5.7 to 10.4. colibri with the 1-bit file: 5.0 to 5.3 writing,
+  31.8 reading.
+- So it would run here at perhaps 6 to 10 tok/s with a streaming engine (the agent's estimate), but only as a 1-bit
+  or 2-bit file. That is a far bigger loss of precision than the one we worry about with Qwen at 3 bits.
+
+The agent's estimates for our machine (not measured; it took some speed off for the AMD card and the two different
+cards): Qwen IQ4_XS with a streaming engine 20 to 35 tok/s, the 111 GB 4-bit file 15 to 25, plain llama.cpp with
+a spilling file 10 to 14.
+
+The big unknown for us: every one of these engines was measured on NVIDIA cards. No one documents an AMD and an
+NVIDIA card together, and tandem's launcher is NVIDIA only.
+
+Sources: github.com/ewhacc/tandem.cpp (docs/results.md, docs/tuning.md), github.com/ggml-org/llama.cpp issue 29130
+and pull 25294, github.com/JustVugg/colibri (docs/tuning.md), github.com/runmyai/tokenwing (docs/how-it-works.md),
+huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF, recipes.vllm.ai/deepseek-ai/DeepSeek-V4.1-Flash.
 
 ## 3. Summary and plan
 
