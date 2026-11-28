@@ -109,6 +109,31 @@ That is too pessimistic. Measurements by others show that about a quarter of the
 picks. An engine that keeps the most-used experts in memory reads much less from the disk than the table says, so
 the disk limit for the 4-bit file is well above 12 tok/s. The measured numbers in section 2.7 are the better guide.
 
+### 1.6 Download of the 4-bit file and the 8-bit lookup table (started 2026-11-28 18:54, owner's decision)
+
+From `huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF`, one file after the other, at the line's full 12 MB/s.
+Expected end: about 22:05. The script resumes if it is run again:
+`/ai/models/Qwen3.8-Flash-Next-UD-Q4_K_XL/fetch-q4.sh` (log: `download.log` in the same folder). It checks all
+SHA-256 checksums at the end against the publisher's values (`expected.sha256.txt` in each folder).
+
+| File | Size, GB | Where |
+|---|---|---|
+| UD-Q4_K_XL part 1 (settings) | 0.01 | `/ai/models/Qwen3.8-Flash-Next-UD-Q4_K_XL/` |
+| UD-Q4_K_XL part 2 | 49.72 | same folder |
+| UD-Q4_K_XL part 3 | 32.80 | same folder |
+| UD-Q4_K_XL part 4 (4-bit lookup table) | 28.80 | **not downloaded**: the publisher's checksum is the same as part 4 of the 3-bit file we have, so it is a hard link to that file (no extra disk space) |
+| 8-bit lookup table `Qwen3.8-Flash-Next-engram-Q8_0.gguf_file` | 54.40 | `/ai/models/Qwen3.8-Flash-Next-engram/` |
+
+So 136.9 GB is downloaded instead of 165.7 GB.
+
+How to use the 8-bit table (publisher's README in the `engram` folder; our build has the flag): add
+`--ple /ai/models/Qwen3.8-Flash-Next-engram/Qwen3.8-Flash-Next-engram-Q8_0.gguf_file` to the start command.
+llama.cpp then ignores the file's own table. No renaming is needed. It works with the 3-bit file too.
+
+Seen in the publisher's file list, **not downloaded**: the draft head that the 3-bit and 4-bit files lack (open
+question of section 2.1). `mtp-Qwen3.8-Flash-Next-Q8_0.gguf` is 4.14 GB; a 4-bit version is 2.79 GB, and "shared"
+versions are 1.91 to 2.79 GB. Whether llama.cpp's `--spec-type draft-mtp` uses it for this model is not checked.
+
 ### 1.4 State of the server (2026-11-28 18:20)
 
 - The optimized Inkling server is running on the daily port and uses both cards. A Qwen test needs it stopped
