@@ -1,6 +1,12 @@
 # Uncensored versions of the models we care about
 
-Researched 2026-11-28. Nothing downloaded or tested yet. All quality numbers are the uploaders' own claims.
+Researched 2026-11-28. All quality numbers are the uploaders' own claims. Nothing tested yet.
+
+**Download queued 2026-11-28 21:30** (the user chose the Inkling and Flash-Next picks below):
+`/ai/models/queue-uncensored.sh` (copy in `server/queue-uncensored.sh`) waits for `fetch-q4.sh` to finish, then
+fetches `/ai/models/Inkling-2-Mini-Heretic-UD-Q4_K_M.gguf` and the three parts in
+`/ai/models/Qwen3.8-Flash-Next-Uncensored-IQ4_XS/`, each checked against the SHA-256 that Hugging Face lists.
+Progress: `tail /ai/models/queue-uncensored.log`. Re-running the script resumes where it stopped.
 
 Server limits used here: 22 GB on the cards + about 45 GB of system memory, 1.2 TB free disk, about 12 MB/s
 download (about 43 GB per hour). Our llama.cpp is build 12826 (2026-11-27), so it is new enough for every
