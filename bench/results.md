@@ -169,3 +169,21 @@ Per launch: fused DEPTH_MIX 14.8 → 10.2 µs (and 10.9 → 8.9 µs for its seco
 Profile (AMD alone, writing): 15.4 ms per token with the logger on, 2,592 launches; small steps 6.7 ms (43%).
 Self-check: DEPTH_MIX 22/22, LOOP_CTRL 4/4, SHORT_CONV 121/121, L2_CLIP 16/16, SITU 4/4. Output checksum unchanged from patch 1 (`35ee86278c`).
 The patch series was re-verified: base commit + 5 patch files gives a tree identical to `/ai/llama.cpp-fusion`.
+
+## 2026-11-28, expert-selection merge (upstream PR 32957)
+
+Patch file: `patches/upstream/0004-pr32957-vulkan-topk-moe-with-bias.patch` (one commit by Jeff Bolz; two conflicts with the PR 33116 code in `ggml_vk_graph_optimize` resolved by keeping both sides).
+
+Effect on the graph: the nine-step expert-selection chain becomes one `TOPK_MOE_SIGMOID_NORM_BIAS` launch per layer step, and the sum of the 8 expert outputs becomes one `MULTI_ADD`. Launches per token 2,592 → 2,256.
+
+| Setup | Before: read / write | With the merge |
+|---|---|---|
+| AMD alone, 8192 | 925 / 64.8 | 920 / 67.5 |
+| 2 layers on NVIDIA, 32768 | 755 / 61.7 | 755 / 64.0 |
+| 4 layers on NVIDIA, 131072 | 658 / 57.6 | 659 / 61.5 |
+| 6 layers on NVIDIA, 196608 | 574 / 46.0 | 576 / 48.1 |
+
+Self-check on `Vulkan1`: TOPK_MOE 694/694, ARGSORT 101/101, TOP_K 534/534, DEPTH_MIX 22/22, LOOP_CTRL 4/4, SHORT_CONV 121/121, L2_CLIP 16/16, SITU 4/4.
+Output checksum `d0670fbcb6`: identical to the unfused Vulkan build again.
+Profile (AMD alone, writing): 14.6 ms per token with the logger on; small steps 5.9 ms (41%).
+Patch series re-verified: base commit + 6 patch files gives a tree identical to `/ai/llama.cpp-fusion`.
