@@ -41,6 +41,18 @@ removed from the server: `queue-uncensored.sh`, `queue-deepseek-coder.sh`, `queu
 `model-downloads.service` was disabled and deleted (`systemctl daemon-reload`). Before that, the copies in the
 project's `server/` folder were checked to be byte-identical (SHA-256). The logs `/ai/models/queue-*.log` are kept.
 
+**Uncensored Qwen3.8-27B, started 29 Nov 17:46 (the user's choice, after a check of newer models found nothing else
+at or above the Inkling line that fits).** `/ai/models/queue-qwen27b-heretic.sh` (copy in
+`server/queue-qwen27b-heretic.sh`, log `queue-qwen27b-heretic.log`) fetches `RVN-Q4_K_M-multilingual.gguf` from
+`0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF` (pinned to repo version `ab8d7bd`, 16.55 GB, SHA-256
+`9ed40ccc...`) as `/ai/models/Qwen3.8-27B-Heretic-RVN-Q4_K_M-multilingual.gguf`. About 12 MB/s, done around 18:10.
+Which file and why: the repo's card now calls its old single file `Qwen3.8-27B-Heretic-Q4_K_M.gguf` "legacy" (an
+older abliteration) and recommends the RVN files: Heretic's ARA method applied three times (trohrbaugh's `-ara`, then
+two more passes), KL 0.0085 against the base model, refusals 0 to 1 of 100 (publisher's numbers), official Qwen3.8 chat
+template embedded, tool calls checked by the publisher through `llama-server`. The `-multilingual` family uses an
+importance matrix that also covers code and tool use. Not taken: the `-mtp` twin (same weights plus Qwen's draft head,
+0.45 GB more; useful only with `--spec-type draft-mtp`), the vision files. The script is removed once the file is in.
+
 Server limits used here: 22 GB on the cards + about 45 GB of system memory, 1.2 TB free disk, about 12 MB/s
 download (about 43 GB per hour). Our llama.cpp is build 12826 (2026-11-27), so it is new enough for every
 mainline file below (the cards ask for b11540 to b12600, or the qwen4exp support from PR #27742).

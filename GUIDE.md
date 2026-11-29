@@ -415,6 +415,10 @@ section of 29 Nov 16:45.
   were then removed from the server (`queue-*.sh`, `downloads-at-boot.sh`, the old `fetch-parts.sh` of the 3-bit
   folder) and the boot service `model-downloads.service` was disabled and deleted. Exact copies are in the
   project's `server/` folder; the logs `/ai/models/queue-*.log` are kept.
+- Downloading since 29 Nov 17:46 (owner's choice): the uncensored Qwen3.8-27B (`RVN-Q4_K_M-multilingual.gguf` from
+  `0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF`, 16.55 GB) into
+  `/ai/models/Qwen3.8-27B-Heretic-RVN-Q4_K_M-multilingual.gguf` by `/ai/models/queue-qwen27b-heretic.sh` (log
+  `queue-qwen27b-heretic.log`), done around 18:10; the script is removed once the file is in and checked.
 - The test server (port 9941) is stopped. The daily server (`run-server`, port 9931) was not running; the owner
   starts it by hand. It still uses the stock build and the old presets (Inkling there writes at ~14 tok/s).
 - At the owner's request the optimized build was started with `/ai/models/inkling-196k start` on port 9931 on the
