@@ -1363,3 +1363,37 @@ The owner asked to set up the newly downloaded full model: DeepSeek V4.1 Flash 1
   SSD waiting per token of 20. A prompt of 2,000 tokens or more touches nearly every expert of the model once,
   so every such prompt costs about 40 to 60 s whatever its length; long prompts are fast per token for that
   reason (102 tok/s at 12,404 tokens).
+
+**Settings tested for the SSD waiting** (same prompt, 128 tokens written, test port):
+
+| Setting | Write | Not in memory when needed | Processor / cards per token |
+|---|---|---|---|
+| A. Daily settings | 5.2 tok/s | 8.7% | 61.5 / 88.9 ms |
+| B. Guess 2 layers ahead (`--moe-stream-lookahead 2`) | 5.2 | 8.5% | 61.8 / 88.8 |
+| C. Guess 3 layers ahead (`--moe-stream-lookahead 3 --moe-stream-guess-pace 2`) | 5.3 | 8.6% | 61.9 / 89.1 |
+| D. Guess 12 experts per layer, not 6 (`--moe-stream-guess-top 12`) | 5.3 | 6.0% | 59.3 / 88.2 |
+| E. No limits on guess reads (`--moe-stream-guess-cap -1 --moe-stream-guess-inflight 0`) | 5.2 | 8.5% | 62.5 / 88.8 |
+
+Settings do not move it. The model's guess for the next layer is rough (the next router reads its input after
+one more attention block), and guessing further ahead is rougher still. Huge pages were measured earlier with
+Qwen: no gain.
+
+**What would speed the full model up** (estimates from the split above; none built yet):
+
+1. Cards, 89 ms. The profiler shows 28 ms of dense products, 12 ms of pool experts and about 2,500 small steps
+   per token (61 ms when each is timed alone; less in normal running). About 25 to 35 ms of the 89 are not
+   kernel time at all and are not attributed yet (pool swaps of 76 MiB per token and host-side work are the
+   candidates). Merging the small steps into a few per layer, and finding the unattributed part, is the largest
+   exact software step: an estimated 25 to 35 ms per token. The same steps are in the Coder build's 37 to 50 ms.
+2. Dense parts re-encoded from 8-bit and 6-bit to 5-bit (as the Coder build has them): about 8 ms less per
+   token and 2.1 GiB of card memory freed, room for about 170 more pool experts (560 -> 730). The file's data is
+   aligned to 4,096 bytes, so a new file can share the 180 GiB of expert blocks with the old one.
+3. The 1660 as a second pool of hot experts. It now holds all 384 experts of layer 2, of which a token uses 6;
+   the same 3.5 GiB would hold about 290 of the most-used experts of all layers.
+4. More system memory (hardware). The experts are 182 GiB and 37 GiB of them fit. This is what removes the SSD
+   waiting (40 to 50 ms per token) and the 40 to 60 s per prompt.
+5. Not exact: leaving out a picked expert that is not in memory when its weight in the mix is small. It would
+   remove most SSD waiting but changes the answers a little; needs the owner's decision and a quality test.
+
+Estimate: 1 to 3 together bring a token from about 190 ms to about 135 ms (5.2 -> about 7.4 tok/s). With enough
+memory on top, about 10 tok/s. The Coder build stays about three times faster (experts 61 GiB against 182).
