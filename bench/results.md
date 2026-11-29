@@ -1185,3 +1185,118 @@ products 1.06 s. What is left for reading: the layer-by-layer prompt mode (each 
 once per piece), not available for this model type.
 
 Daily script: `--moe-stream-gpu-waves 32 --moe-stream-copy-ahead 2` added.
+
+## 2026-11-29 11:40 to 15:20, DeepSeek V4.1 Flash in TokenWing: reading 120 -> 158 to 211 tok/s at 196K
+
+Goal set by the owner at 13:40: 150 tok/s reading and 20 tok/s writing at 196K context, with real context and
+large prompts. Reading is reached; writing is not (11 to 12 tok/s after a fresh long prompt).
+
+All numbers: 196K context, pieces of 512 tokens, both cards, `bench/bench.py --funcs N --gen 128 --runs 1`
+(one prompt read from an empty context, then 128 tokens written). Development build `build-dev`, then the daily
+build `build-dl-noomp`.
+
+| Prompt | Start of the day (normal mode) | + layer by layer (patch 8) | + 1660 kernel (patch 9) | + sparse prompt attention (patch 10) |
+|---|---|---|---|---|
+| 2,000 to 2,800 tokens | 116 to 122 | 126 to 129 | 171 to 183 | same |
+| 6,200 to 8,200 | 126 to 130 | 140 to 149 | 204 to 219 | 204 to 209 |
+| 12,400 | - | 137 | 194 to 199 | **211** |
+| 25,200 | - | - | 155 | **200** |
+| 50,700 | - | - | 107 | **185** |
+| 103,700 | - | - | - | **158** |
+
+Writing in the same runs: 8.7 to 10.4 tok/s before the writing work below, 10.9 to 11.8 after it.
+Daily server after the update (port 9931, 12,404-token prompt, two runs): read 205 and 210, write 10.9 and 11.7.
+
+### 1. Layer-by-layer prompt mode for this model type (patch 8)
+
+TokenWing's `--moe-stream-layer-major 1` reads a prompt call layer by layer: every 512-token piece through layer
+0, then every piece through layer 1, and so on, and each layer's experts run once for the whole call. It existed
+for three model types; `deepseek41` was not one of them. What it needed:
+
+- The window cache reuses cells, so a later layer that replays an earlier piece must see the cells as that piece
+  left them: the DeepSeek memory now keeps each piece's cell records and builds the mask and the look-up table's
+  previous tokens from them (`rewind()` / `reapply()` in `llama-kv-cache-dsv4`).
+- What one layer hands the next lives per token in the call's `lm_inj` rows: the hyper-connection weights (the
+  FFN mix's post gates and combine matrix, and its pre weights, which the *next* layer's attention uses), the
+  index layer's 512 picks, and the candidate blocks: 2,584 numbers per token, 133 KB per token with the hidden state.
+- The graph builds a layer range, and a streamed layer in two parts: attention and router per piece, then one
+  expert step for the whole call.
+
+Checked in a setting where the normal mode repeats exactly (plain profile, pieces of 8 tokens, 526-token prompt,
+next-token log-probabilities): groups of 1, 2, 3, 5, 10, 14, 20, 22 and 24 layers all give the normal mode's
+numbers with difference 0.0000. Two things found on the way:
+
+- With group sizes 1 to 3 there was a difference of 0.017. Cause: a group that ends with a layer whose experts
+  are on the 1660 had the "pre weights for the next layer" computed on the 1660 instead of the AMD card (they
+  followed the expert step in the step list). Same values up to rounding, but not the same numbers; fixed by
+  building the layer's own tail first.
+- The fast form (experts once per call) cannot match bit for bit: the experts are summed in another order. The
+  state after every layer was compared with the exact form: identical through the three 1660 layers, 0.06% off
+  in the largest value after the first streamed layer, growing to about 1% by layer 37, the size plain rounding
+  noise reaches in this model. Same best next token on every test prompt.
+
+`--moe-stream-window 1` (an engine feature for calls of 4,096 tokens and more) must stay off on this machine: it
+prints "a page move failed (No such file or directory)" and the server then grows until its memory limit stops
+it (seen at 7,283 tokens). With it off memory is flat (41.7 GB at 6,000 tokens, 42.0 GB at 104,000).
+
+The mode alone gave only +11 to +15%, because two other things took most of the time:
+
+### 2. The GTX 1660 ran a kernel for hardware it does not have (patch 9)
+
+Card profile of a 6,169-token prompt: the 1660 took 17.0 of 39 s for the expert steps of its three layers (145 ms
+per call of 512 tokens), about 20 times slower per layer than the AMD card. ggml picks the tensor-core (MMA)
+kernels for every card of the 1660's generation; the GTX 16xx have no tensor cores and run them in a slow
+fallback. ggml's own hint is to compile the older-card kernels (`CMAKE_CUDA_ARCHITECTURES=61-virtual`); CUDA 13.5
+cannot compile for that generation any more ("Unsupported gpu architecture 'compute_61'"). Patch 9 adds a build
+switch, `-DCMAKE_CUDA_FLAGS=-DGGML_CUDA_NO_TURING_MMA` with `-DGGML_CUDA_FORCE_MMQ=ON`, that selects the plain
+integer (dp4a) kernels and their settings table at the card's own level.
+Result: 145 -> 25 ms per call. `test-backend-ops` on CUDA0: MUL_MAT_ID 959 of 959, MUL_MAT 2,490 of 2,490 passed.
+This was wrong for every TokenWing run with layers on the 1660 since the first build, Qwen included.
+
+### 3. Prompt attention was dense on the AMD card (patch 10)
+
+Card profile of a 25,154-token prompt after step 2: the attention step took 70.6 of 158.7 s of the AMD card's
+time (44%), about 5 ms + 2.2 ms per 1,000 tokens of context per layer and piece. The model only needs the window
+(128 tokens) plus 512 selected compressed rows per token and says so (`n_kv_max`), but ggml's sparse attention
+exists only in the kernel for cards with matrix instructions (NVIDIA tensor cores, AMD data-centre cards). The RX
+6950 XT runs the "tile" kernel, which had no sparse mode, so every token was compared with every compressed row.
+
+Patch 10 gives the tile kernel the same index-list mode: the existing helper makes one list per group of queries
+(the rows at least one of them can see), the kernel copies the list entries of an iteration to shared memory and
+loads K and V rows through them, and reads each query's mask at the row's own column. The helper now makes lists
+for groups of 2, 4, 16 and 32 queries too (it had 1 and 8). Switch: `GGML_CUDA_FA_TILE_SPARSE=0` off, `=2` one
+report line per call.
+Checks: `test-backend-ops -o FLASH_ATTN_EXT` with 24 new cases for prompt batches (head size 512 in groups of 4
+queries, batches of 64, 66 and 512, with and without sinks, 16-bit and 8-bit caches): 4,064 of 4,064 passed on
+ROCm0 and on CUDA0; the report lines show the sparse path taken for groups of 1, 2, 4 and 8.
+
+### 4. Writing after a long prompt
+
+Per written token after a 12,404-token prompt (the engine's own counters): processor 38 ms, cards 65 ms, 41% of
+the expert picks served from the AMD card's pool. After a 2,000-token prompt repeated three times: 31 ms and
+48 ms, 53% (12.8 to 13.0 tok/s). Disk waits are 2 to 3 ms per token: writing is limited by computing.
+
+| Change | Write after 12,404 tokens | Cards / processor per token | Picks from the card pool |
+|---|---|---|---|
+| As it was | 9.9 | 64.8 / 38.2 ms | 41.0% |
+| Pool ranking ages over the prompt's tokens (patch 11) | 10.3 | 61.7 / 36.3 | 44.9% |
+| + 16-bit context cache (`-ctk f16 -ctv f16`) | 10.6, then 11.4 | 54.0 / 34.7 | 47.6% |
+| + pool adapts every 4 tokens, up to 128 swaps | 11.1, then 11.8 | 52.3 / 34.0 | 48.3% |
+| pool adapts every 16 tokens, up to 32 swaps | 10.8, then 10.7 | 62.2 / 34.4 | 47.9% |
+
+- Patch 11: the pool's ranking added 1 for every expert pick of a whole prompt and aged nothing until reply
+  words came, so a long prompt's totals decided the pool and the reply could not move them. Now a prompt's
+  tokens age like reply words (half-lives of 256 and 1,024 tokens).
+- The 8-bit context cache made the card unpack and rotate cache rows for every token and layer (in the profile:
+  the copy of the compressed cache for the index step alone 6 ms per token at 25,000 tokens, growing with the
+  context). This model's cache is small; with 16-bit the pool keeps its 24 experts per layer.
+- `--moe-stream-prompt-values 1 --moe-stream-vram-end-fill 2` changed nothing: llama-server sends a prompt's
+  last 4 tokens as their own call, and the engine's "prompt-end weights" are only made in a multi-wave call.
+
+What a written token costs now, and why 20 tok/s is not in reach by settings: about 34 ms on the processor and
+52 ms on the cards, one after the other in each of the 40 layers. The processor reads about 1 GB of expert
+weights per token (115 expert uses of 8.5 MB), close to what its memory delivers. The card's part is mostly
+5-bit dense products (about 0.5 ms per layer; this card has no integer dot-product instruction) and about 65
+small steps per layer. Ideas not built yet, largest first: the shared expert of each layer computed on the 1660
+while the processor works (about 8 ms), a faster 5-bit product for this card, the 1660's memory as a second pool
+of hot experts instead of three whole layers, fewer and merged small steps.

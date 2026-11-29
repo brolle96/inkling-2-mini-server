@@ -556,11 +556,16 @@ as `run-server`; stop `run-server`, `inkling-196k` or `qwen-tokenwing` first). O
 `llama/DeepSeek-V4.1-Flash-Coder`. Checked through the port: a tool call comes back correctly, thinking is separated
 from the answer.
 
-| At 196K context | Speed |
+| At 196K context (state 29 Nov 15:20) | Speed |
 |---|---|
-| Writing, short repeated test | 14.2 tok/s |
-| Writing after a fresh 2,400-token prompt | about 10 tok/s |
-| Reading a prompt | about 120 tok/s (a 10,000-token prompt takes about 1.5 minutes); it was 53 before the work of 29 Nov 11:00 |
+| Reading a 12,000-token prompt | 211 tok/s (one minute) |
+| Reading 25,000 / 50,000 / 104,000 tokens | 200 / 185 / 158 tok/s |
+| Writing after a fresh long prompt | 11 to 12 tok/s |
+| Writing once the card's expert pool has adapted to the text | about 13 tok/s |
+
+Goal set by the owner on 29 Nov 13:40: **150 tok/s reading and 20 tok/s writing at 196K with real, large
+prompts.** Reading is reached (it was 53 in the morning and 120 at noon). Writing is not; what limits it and what
+could still be built is at the end of this section.
 
 **What was done** (numbers in `bench/results.md`, section of 29 Nov 09:50)
 
@@ -585,14 +590,35 @@ from the answer.
   takes prompt pieces of 32 tokens and more (the last, shorter piece used to go to the processor and took most of
   the time), the card's batched kernel learned the 1-bit format IQ1_M (our patch 7, checked with `test-backend-ops`
   on both cards), and experts are copied to the card ahead of use. It was not the SSD, as first guessed.
-  Left for reading: the layer-by-layer prompt mode (layer-major), which this model type does not have; pieces
-  larger than 512 tokens crash the engine's prompt path.
+  Pieces larger than 512 tokens crash the engine's prompt path.
+- Reading, afternoon of 29 Nov: 120 to 158-211 tok/s (table and details in `bench/results.md`, section of 11:40).
+  Three changes, all ours, patches 8 to 10 in `patches/tokenwing/`:
+  1. The layer-by-layer prompt mode (`--moe-stream-layer-major 1`) now works for this model type: each expert
+     goes to the card once per prompt call, not once per 512 tokens. It gives the normal mode's numbers exactly
+     in the strict test. The engine's `--moe-stream-window` feature must stay **off** on this machine (its page
+     moves fail and the server grows until its memory limit stops it).
+  2. The GTX 1660 was running kernels written for tensor cores, which it does not have (a slow fallback: its
+     three layers took 40% of all reading time). The NVIDIA module is now built with
+     `-DCMAKE_CUDA_FLAGS=-DGGML_CUDA_NO_TURING_MMA -DGGML_CUDA_FORCE_MMQ=ON`: 6 times faster there. This
+     affected every TokenWing run with layers on the 1660, Qwen included: rebuild before measuring Qwen again.
+  3. The prompt's attention step compared every token with every compressed row on the AMD card (the sparse
+     form existed only for cards with matrix instructions). Our sparse mode for the "tile" kernel removes that:
+     reading no longer falls off with context length (155 to 200 tok/s at 25,000 tokens).
+- Writing, afternoon of 29 Nov: 9.9 to 11-12 tok/s after a long prompt. The context cache is now 16-bit
+  (`-ctk f16 -ctv f16`; with 8-bit the card unpacked and rotated it for every token), the card pool's ranking
+  ages over the prompt's tokens (patch 11) and the pool adapts every 4 tokens.
 - Done 29 Nov 11:00: the model now hands the engine a prediction of the next layer's experts (13.5 to 14.2 tok/s,
   disk waits halved). The cache warm-up (patch 4) does **not** help this model: its processor step is limited by
   the arithmetic of the 1-bit and 2-bit formats, not by memory.
-- The card's 38 ms per token: the 5-bit (Q5_K) matrix products are the largest item (about 17 ms in the profile,
-  at roughly half the card's memory speed). A faster 5-bit product for this card is the largest open gain for
-  writing; then faster processor kernels for IQ1_M / IQ2_XXS / IQ2_XS, and the merged selection step for this router.
+- **Why writing is at 11 to 13 and not 20 tok/s.** A written token passes 40 layers one after the other; in each
+  the AMD card works first (attention, router), then the processor computes the experts that are not on a card.
+  Measured per token after a 12,000-token prompt: cards 52 ms, processor 34 ms. The processor reads about 1 GB
+  of expert weights per token, close to what its memory delivers; half of the expert picks are served from the
+  AMD card's pool (24 experts per layer fit). The card's part is mostly the 5-bit dense products (this card has
+  no integer dot-product instruction) and about 65 small steps per layer.
+  Not built yet, largest first: each layer's shared expert computed on the 1660 while the processor works (about
+  8 ms per token); a faster 5-bit product for this card; the 1660's memory as a second pool of hot experts
+  instead of three whole layers; fewer and merged small steps. My estimate with all of them: 16 to 18 tok/s.
 - The 4-bit DeepSeek files (445 to 500 GB) were not tried.
 
 ### 6.1 Status at a glance (2026-11-28)

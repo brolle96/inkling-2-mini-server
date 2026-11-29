@@ -3,9 +3,18 @@
 # 192 experts per layer), on the TokenWing engine with our DeepSeek 4.1 port (branch deepseek41 of /ai/tokenwing):
 # both cards in one program (the AMD card through ROCm does the fixed work and holds the most-used experts, the
 # NVIDIA card holds all experts of three layers), the other experts in system memory and on the SSD.
-# Measured on 2026-11-29 at 196K context: writes 14 tok/s on a short repeated test and about 10 tok/s after a
-# fresh prompt, reads a prompt at about 120 tok/s (the card takes prompt pieces of 32 tokens and more, experts are
-# copied to the card ahead of use, and our 1-bit kernel for the card: patch 7).
+# Measured on 2026-11-29 at 196K context (afternoon, patches 8 to 11): reads a prompt at 211 tok/s (12,000 tokens),
+# 200 (25,000), 185 (50,000), 158 (104,000); writes about 11 to 12 tok/s after a fresh long prompt and about 13
+# once the card's expert pool has adapted to the text. What the settings below are for:
+#   - prompts are read layer by layer (--moe-stream-layer-major 1, our patch 8): each expert goes to the card once
+#     per prompt call instead of once per 512 tokens;
+#   - the engine's "window" feature is OFF (--moe-stream-window 0): on this machine its page moves fail and the
+#     server then grows until its memory limit stops it (seen on a 7,000-token prompt);
+#   - the context cache is 16-bit (-ctk f16 -ctv f16): this model's cache is small, and with 8-bit the card unpacks
+#     and rotates it again for every token;
+#   - the card's expert pool adapts every 4 written tokens (--moe-stream-vram-follow-tick 4, up to 128 swaps).
+# The build needs our kernel changes: the NVIDIA module without the tensor-core path (patch 9; the GTX 1660 has
+# none and ran its prompt work 6 times slower with it) and sparse prompt attention on the AMD card (patch 10).
 #
 #   deepseek-tokenwing start     start it (takes about 30 seconds)
 #   deepseek-tokenwing stop      stop it
@@ -76,7 +85,7 @@ start)
     setsid nohup systemd-run --scope -q -p MemoryMax=${MEMMAX}M -p MemorySwapMax=0 -- \
         "$BIN" --host "$HOST" --port "$PORT" -m "$MODEL" --alias DeepSeek-V4.1-Flash-Coder \
         --device ROCm0,CUDA0 -ts 1,0 --load-mode dio -fit off -ngl 99 \
-        -c "$CTX" -ctk q8_0 -ctv q8_0 -np 1 -t 12 -b 2048 -ub 512 --cache-ram 0 --ctx-checkpoints 2 \
+        -c "$CTX" -ctk f16 -ctv f16 -np 1 -t 12 -b 2048 -ub 512 --cache-ram 0 --ctx-checkpoints 2 \
         --jinja --reasoning-format deepseek \
         --moe-stream model --moe-stream-ram-free "$RAM_FREE" \
         --moe-stream-gpu-layers-device "CUDA0=$NV_LAYERS" \
@@ -88,9 +97,10 @@ start)
         --moe-stream-lookahead 1 --moe-stream-proj-ready 1 \
         --moe-stream-protect-named 1 --moe-stream-guess-inflight 4 --moe-stream-vram-free 200MiB \
         --moe-stream-gpu-skip-zero 1 --moe-stream-vram-follow 1 --moe-stream-vram-parallel 1 \
+        --moe-stream-vram-follow-tick 4 --moe-stream-vram-follow-swaps 128 \
         --moe-stream-vram-copyback 1 --moe-stream-async-h2d 0 --moe-stream-layer-major 1 \
         --moe-stream-layer-major-batch 32768 --moe-stream-wave-plan 1 \
-        --moe-stream-read-ahead 1 --moe-stream-idle-load 2 --moe-stream-window 1 --moe-stream-vram-end-fill 1 \
+        --moe-stream-read-ahead 1 --moe-stream-idle-load 2 --moe-stream-window 0 --moe-stream-vram-end-fill 1 \
         --moe-stream-prompt-defer 1 --moe-stream-gpu-wave-skip-zero 1 --moe-stream-prompt-split 1 \
         --moe-stream-vram-lend-prompt 1 --moe-stream-cpu-down-scale 1 --moe-stream-cpu-topk 1 \
         --moe-stream-cpu-q8-tiled 1 --moe-stream-cpu-fa 1 --moe-stream-cpu-mmid-merge 1 --moe-stream-cpu-iqk 8 \
