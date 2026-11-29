@@ -130,6 +130,54 @@ by SHA-256. Started 29 Nov 08:09, expected done around 15:40. Free disk afterwar
 | Nearest below 4-bit: `AtomicChat` Q2_K (3.58 bits) 335 GB, mainline, KLD 0.10, MMLU unchanged; `orcarouter` Mix-256G (3.36 bits on experts) 346 GB, KLD 0.05, needs unmerged PR #30817 | 335 to 346 GB | see left | 200 to 236 GB without the lookup table, still three to four times our memory. |
 | Skip: `Adolphsson/DeepSeek-V4.1-Flash-UNCENSORED-GGUF` Q4_K_M 426 GB | | | Built from the older V4.1 Flash, not 1017. |
 
+## Smarter uncensored Qwen3.8-Flash-Next (researched 2026-11-29)
+
+The question: is there an uncensored Flash-Next that is smarter than the AtomicChat IQ4_XS we downloaded? Yes. The
+AtomicChat file is called IQ4_XS, but its expert weights (the part that does most of the work) are mostly 2 to 3 bits.
+I read the headers of both files on the server:
+
+| File | Experts | Lookup table (on disk) | Rest | Total |
+|---|---|---|---|---|
+| Normal Unsloth UD-IQ3_XXS (3-bit) | 50.3 GB: IQ4_NL 21.2, IQ2_S 14.0, IQ3_XXS 13.5, IQ4_XS 0.9 | IQ4_NL 28.8 | 4.5 | 83.6 GB |
+| AtomicChat uncensored "IQ4_XS" (downloaded) | 47.8 GB: IQ4_NL 22.6, IQ2_XS 17.5, IQ3_XXS 7.7 | Q4_1 32.0 | 5.5 | 85.3 GB |
+| Normal Unsloth UD-Q4_K_XL (4-bit, deleted from the server 29 Nov) | 77.0 GB: Q4_K 44.4 + Q5_K 1.2 (gate/up), Q5_1 27.1 + Q8_0 4.5 (down) | IQ4_NL 28.8 | about 5 | 111.3 GB |
+| AtomicChat uncensored "Q5_K_M" | 69.8 GB: IQ4_XS 32.1, IQ4_NL 17.0, Q5_K 13.8, Q5_0 6.9 | Q4_1 32.0 | | 107.3 GB |
+
+(Experts and lookup table of the last two rows are from the research agent's header reads, not mine.)
+
+**Best pick: `mrfakename/Qwen3.8-Flash-Next-abliterated-GGUF`, folder `UD-Q4_K_XL`** (4 parts, 111.3 GB, not gated,
+made 2026-11-18). It is Unsloth's UD-Q4_K_XL with the uncensoring edit applied in place: one refusal direction at
+strength 1.6 projected out of `attn_output` (12 full-attention layers), `ssm_out` (36 linear-attention layers) and
+`ffn_down_shexp` (all 48); only those 96 tensors were dequantized, edited and requantized to their original types. The
+routed experts and the lookup table are not touched. Checked by me on the Hugging Face file list: parts 1 and 4 have the
+same SHA-256 as Unsloth's (`acc44040...`, `5de8b5db...`), and part 4 is also identical to our 3-bit folder's part 4
+(the lookup table, still on the server). So only parts 2 and 3 (49.7 + 32.8 = 82.5 GB, about 2 hours) need
+downloading; part 4 can be a hard link. Uploader's numbers: refusals 99 to 7 of 100 (chat) and 96 to 1 of 100 (think
+mode), first-token KL on harmless prompts 0.068; tested on mainline llama.cpp commit `2cbfc3c`. Same layout as the
+4-bit file we ran in TokenWing (17 to 20 tok/s with real prompts), so the same preparation and about the same speed
+are expected. Not tested by us. The repo also has the edit as a 2.3 MB LoRA (`abliteration-lora.gguf`, for use on the
+normal Unsloth file with `--lora`) and a Q8_0 draft head.
+
+Second: **the huihui v2 edit**, the only one with a coding number. It edits the same three tensor kinds, experts not
+touched. Third-party test (nazeshinjite, at Q5): Aider Polyglot pass@2 92.9% against 90.5% for the normal model
+(that is, no loss), refusals 14 of 100 (harmful_behaviors), 3 of 100 on JailbreakBench with thinking, KLD 0.040.
+Ready-made on Unsloth's file: `lhh5051/Qwen3.8-Flash-Next-UD-Q4_K_XL-Huihui-Abliterated`, three strengths
+(`ablate-0/1/2`), 111.3 GB each; part 4 again identical to ours, parts 1 to 3 differ. As a LoRA:
+`nazeshinjite/Qwen3.8-Flash-Next-Abliterated-LoRA` (2.3 MB). `huihui-ai`'s own `unsloth-UD-Q4_K_XL-V2` is
+re-quantized with its own importance matrix and split differently (no shared parts).
+
+Others, from the research agent (not checked by me):
+- `NeosQ/Qwen3.8-Flash-Next-Uncensored-UD-Q4_K_XL` (111.3 GB): orcarouter's uncensored weights quantized to
+  Unsloth's layout with Unsloth's importance matrix. Orcarouter edits the experts too. AtomicChat measured orcarouter
+  at Q8_0: KLD 0.022, MMLU 86.65%.
+- `spiritfather/Qwen3.8-Flash-Next-heretic-2-GGUF` Q4_K_M (140.4 GB, lookup table Q8_0): Heretic, closest to the
+  original in AtomicChat's test (KLD 0.019, MMLU 87.2%), but bigger.
+- Make our own: uncensored full weights are about 360 GB (`trohrbaugh/Qwen3.8-Flash-Next-heretic-2` not gated);
+  Unsloth's importance matrix is published (`imatrix_unsloth.gguf_file`, 0.58 GB); mainline converts `qwen4exp`.
+  Worth it only for heretic-2 (it edits the experts and has the lowest KLD). About 8.5 h download.
+- Bigger: Unsloth UD-Q5_K_XL (158.3 GB, experts 98.4 GB) plus one of the LoRAs. More streaming than the 4-bit file,
+  so probably slower than 17 to 20 tok/s. Not measured.
+
 ## Warnings
 
 - These are community edits, not releases by the model makers.
