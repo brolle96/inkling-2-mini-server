@@ -1,6 +1,11 @@
 # Uncensored versions of the models we care about
 
-Researched 2026-11-28. All quality numbers are the uploaders' own claims. Nothing tested yet.
+Researched 2026-11-28. All quality numbers are the uploaders' own claims.
+
+**Tested since:** the uncensored Inkling runs since 2026-11-29 17:00 (`/ai/models/inkling-196k start uncensored`,
+64 tok/s at 196K, same as the normal model). The download had to be rewritten into llama.cpp's layout first
+(`server/inkling2-to-loop-layout.py`, no weight changed); see `bench/results.md`, section of 29 Nov 16:45. The
+uncensored DeepSeek Coder build and the full Q2_K run on TokenWing (`GUIDE.md` 6.0b).
 
 **Download queued 2026-11-28 21:30** (the user chose the Inkling and Flash-Next picks below):
 `/ai/models/queue-uncensored.sh` (copy in `server/queue-uncensored.sh`) waits for `fetch-q4.sh` to finish, then

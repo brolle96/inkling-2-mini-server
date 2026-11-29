@@ -375,6 +375,22 @@ same cards): stop one before starting the other. It switches full-performance mo
 `/ai/models/inkling-196k.log`. Checked 2026-11-28: reachable from the Mac, requests without the key are refused,
 a chat answer wrote at 64.6 tok/s, and a tool call was returned correctly.
 
+**The uncensored Inkling 2 Mini (added 2026-11-29 17:00)** runs with the same script:
+
+```bash
+/ai/models/inkling-196k start uncensored
+```
+
+It serves Inkling 2 Mini Heretic (JoaoZaokk, UD-Q4_K_M) under the name `Inkling-2-Mini-Uncensored`; OpenCode on
+the Mac lists it as `llama/Inkling-2-Mini-Uncensored`. `start` without a word is the normal model; `stop` and
+`status` are the same for both. Same speed and memory as the normal model (575 to 582 read, 64 write at 196K).
+The download (`Inkling-2-Mini-Heretic-UD-Q4_K_M.gguf`) does not load in llama.cpp: it was written in another
+layout (`inkling2`, 48 blocks). `/ai/models/inkling2-to-loop-layout.py` rewrites it without changing a weight
+into `Inkling-2-Mini-Heretic-UD-Q4_K_M.loop.gguf`, the file that runs; its `--check` mode proves the result has
+the normal file's header and layout and differs in exactly 31 weight tensors. Checked: tool call, two coding
+tasks and a sum correct; it answers two test questions the normal model refuses. Details: `bench/results.md`,
+section of 29 Nov 16:45.
+
 | | Read | Write | Memory |
 |---|---|---|---|
 | Short prompt (2,330 tokens) | 590 | **65** | NVIDIA 3.8 GB, AMD 15.9 GB |

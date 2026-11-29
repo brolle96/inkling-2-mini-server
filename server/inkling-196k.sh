@@ -3,26 +3,50 @@
 # 196K context, layers 18-22 on the NVIDIA card, everything else on the AMD card.
 # About 590 tok/s reading and 65 tok/s writing on a short prompt, 53 writing with 100K tokens loaded.
 #
-#   inkling-196k start     start it (takes about 20 seconds)
-#   inkling-196k stop      stop it
-#   inkling-196k status    is it running, and how full are the cards
+#   inkling-196k start               start the normal model (takes about 20 seconds)
+#   inkling-196k start uncensored    start the UNCENSORED model instead (see below)
+#   inkling-196k stop                stop it
+#   inkling-196k status              is it running, which model, and how full are the cards
 #
-# It serves this ONE model on the daily port (9931) under the name "Inkling-2-Mini", with the same API key as
-# run-server, so clients set up for the daily server work unchanged. It is not the router: whatever model name
-# a client asks for, this model answers. It cannot run at the same time as run-server (same port, same cards):
-# stop one before starting the other.
+# "uncensored" = Inkling 2 Mini Heretic (JoaoZaokk, UD-Q4_K_M): the same model with 31 weight tensors edited so it
+# does not refuse. The download uses another file layout that llama.cpp does not read; inkling2-to-loop-layout.py
+# rewrites it (weights copied as they are) into Inkling-2-Mini-Heretic-UD-Q4_K_M.loop.gguf, which is what runs
+# here. Same speed and same memory use as the normal model (measured 2026-11-29: 580 read / 64 write).
+#
+# It serves ONE model on the daily port (9931) under the name "Inkling-2-Mini" (normal) or
+# "Inkling-2-Mini-Uncensored", with the same API key as run-server, so clients set up for the daily server work
+# unchanged. It is not the router: whatever model name a client asks for, this model answers. It cannot run at
+# the same time as run-server, qwen-tokenwing or deepseek-tokenwing (same port, same cards): stop one before
+# starting the other.
 #
 # Installed on the server as /ai/models/inkling-196k. Settings: CTX (context size), PORT, HOST.
 
 HERE=/ai/models
 BIN=/ai/llama.cpp-fusion/build-cuda-vulkan/bin/llama-server
-MODEL=$HERE/Inkling-2-Mini-UD-Q4_K_M.gguf
 KEY_FILE=$HERE/api-keys.txt
 PORT=${PORT:-9931}
 HOST=${HOST:-0.0.0.0}
 CTX=${CTX:-196608}
 LOG=$HERE/inkling-196k.log
 PIDF=$HERE/inkling-196k.pid
+WHICHF=$HERE/inkling-196k.which
+
+# which model: "normal" (default) or "uncensored" (the second word of the command, or WHICH=...)
+WHICH=${2:-${WHICH:-normal}}
+case "$WHICH" in
+normal)
+    MODEL=$HERE/Inkling-2-Mini-UD-Q4_K_M.gguf
+    ALIAS=Inkling-2-Mini
+    ;;
+uncensored)
+    MODEL=$HERE/Inkling-2-Mini-Heretic-UD-Q4_K_M.loop.gguf
+    ALIAS=Inkling-2-Mini-Uncensored
+    ;;
+*)
+    echo "unknown model '$WHICH': use normal or uncensored"
+    exit 1
+    ;;
+esac
 
 AMD=$(for c in /sys/class/drm/card?/device; do [ "$(cat "$c/vendor" 2>/dev/null)" = 0x1002 ] && echo "$c"; done | head -1)
 
@@ -39,7 +63,7 @@ start)
         exit 0
     fi
     if pgrep -x llama-server > /dev/null; then
-        echo "another llama-server is running (the daily server?). Stop it first:"
+        echo "another llama-server is running (the daily server, a TokenWing server or a test?). Stop it first:"
         pgrep -a -x llama-server | cut -c1-110
         exit 1
     fi
@@ -61,11 +85,12 @@ start)
     export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json
     export LLAMA_LAYER_DEVICES=18-22:CUDA0
 
-    setsid nohup "$BIN" --host "$HOST" --port "$PORT" -m "$MODEL" --alias Inkling-2-Mini \
+    setsid nohup "$BIN" --host "$HOST" --port "$PORT" -m "$MODEL" --alias "$ALIAS" \
         --device CUDA0,Vulkan0 -ts 0,49 -ngl all --split-mode layer \
         -c "$CTX" -ctk q8_0 -ctv q8_0 -fa on --load-mode none \
         -t 6 -tb 20 -b 512 -ub 512 --jinja --parallel 1 > "$LOG" 2>&1 < /dev/null &
     echo $! > "$PIDF"
+    echo "$WHICH" > "$WHICHF"
 
     for _ in $(seq 1 90); do
         if ! running; then
@@ -74,7 +99,7 @@ start)
             exit 1
         fi
         if curl -s -m 2 "http://127.0.0.1:$PORT/health" 2>/dev/null | grep -q '"ok"'; then
-            echo "Inkling 2 Mini is ready on port $PORT, context $CTX"
+            echo "Inkling 2 Mini ($WHICH, name $ALIAS) is ready on port $PORT, context $CTX"
             mem
             exit 0
         fi
@@ -95,14 +120,14 @@ stop)
     ;;
 status)
     if running; then
-        echo "running (process $(cat "$PIDF")), port $PORT, health: $(curl -s -m 2 "http://127.0.0.1:$PORT/health" 2>/dev/null)"
+        echo "running: model '$(cat "$WHICHF" 2>/dev/null || echo normal)' (process $(cat "$PIDF")), port $PORT, health: $(curl -s -m 2 "http://127.0.0.1:$PORT/health" 2>/dev/null)"
     else
         echo "not running"
     fi
     mem
     ;;
 *)
-    echo "usage: inkling-196k start | stop | status"
+    echo "usage: inkling-196k start [uncensored] | stop | status"
     exit 1
     ;;
 esac
