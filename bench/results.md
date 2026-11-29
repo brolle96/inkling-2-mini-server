@@ -992,3 +992,27 @@ in memory), but nothing read them, because OpenMP owns the worker threads there.
 the second build are for. The measurement had to stop here: the daily server was started on both cards.
 
 The server's stop at 23:30 on 2026-11-28 was a `shutdown now` typed in a terminal (system log), not a memory problem.
+
+## 2026-11-29 08:30 to 08:40, cache warm-up measured on the 3-bit file (patch 4)
+
+The 4-bit folder (`Qwen3.8-Flash-Next-UD-Q4_K_XL`) was no longer on the server in the morning, so the first
+measurement of patch 4 is on the 3-bit file (UD-IQ3_XXS). 8K context, both cards (the 1660 holds the experts of
+layers 5, 6, 7), short repeated prompt, 12 threads.
+
+| Build | Warm-up | Write, tok/s | Total per token | Card busy | Processor |
+|---|---|---|---|---|---|
+| `build-dl` (OpenMP) | off | 30.6 | 31.0 ms | 27.5 ms | 7.0 ms |
+| `build-dl` (OpenMP) | 6 reader threads (`MOE_STREAM_WARM_THREADS=6`) | 29.9 | 32.0 ms | 27.6 ms | 6.7 ms |
+| `build-dl-noomp` | off | 30.7 | 30.8 ms | 27.5 ms | 6.0 ms |
+| `build-dl-noomp` | the idle worker threads read (`MOE_STREAM_WARM=1`) | 30.8 | 31.1 ms | 27.4 ms | 5.0 ms |
+
+- The warm-up works as built: per layer the helper posts 2.98 experts (5.9 MB), and 97% of that is read before the
+  step starts. Of the experts the processor then computes, 56.7% had been posted (the prediction names the others
+  wrongly or not at all).
+- With the worker threads reading, the processor's expert work drops from 6.0 to 5.0 ms per token. Extra reader
+  threads on other cores help little (7.0 to 6.7 ms) and cost speed: they take processor time, and data in another
+  core's cache is slow to fetch.
+- The speed does not change on this file. Its experts are small, the cards serve 76% of the picks, and the token's
+  time is the card's time (27.5 of 30.8 ms). The warm-up pays where the processor sets the pace: the UD-Q4_K_XL
+  file (processor 14 ms per token, card hits 65%), and any file after a long prompt, when the cards serve fewer picks.
+- The build without OpenMP is slightly better by itself (processor 6.0 against 7.0 ms).
