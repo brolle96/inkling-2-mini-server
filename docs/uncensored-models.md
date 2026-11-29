@@ -22,6 +22,12 @@ model-downloads` resumes it, `journalctl -u model-downloads` shows what the serv
 `DeepSeek-V4.1-Flash-1017-Uncensored-Coder-IQ2_XXS/` (5 parts + Engram lookup table, 182.7 GB) done 29 Nov 08:08, all
 6 checksums OK, Engram linked as part 6. The DeepSeek Q2_K download started 08:09 (about 12.5 MB/s, expected done
 around 15:40).
+**Queued 29 Nov 09:37:** `/ai/models/queue-flashnext-abliterated.sh` (copy in `server/queue-flashnext-abliterated.sh`,
+log `queue-flashnext-abliterated.log`) waits for the Q2_K queue, then fetches parts 1 to 3 of mrfakename's uncensored
+4-bit Flash-Next (82.5 GB, pinned to repo version `edbc213`) into `/ai/models/Qwen3.8-Flash-Next-Abliterated-UD-Q4_K_XL/`
+as `Qwen3.8-Flash-Next-Abliterated-UD-Q4_K_XL-0000N-of-00004.gguf`, and makes part 4 a hard link to the 3-bit file's
+part 4 after checking it (same SHA-256 `5de8b5db...`). Expected done around 17:40. It is also on the boot service's
+list. Was started by hand (`setsid nohup`), so `systemctl stop model-downloads` does not stop it until a restart.
 
 Server limits used here: 22 GB on the cards + about 45 GB of system memory, 1.2 TB free disk, about 12 MB/s
 download (about 43 GB per hour). Our llama.cpp is build 12826 (2026-11-27), so it is new enough for every
@@ -145,7 +151,7 @@ I read the headers of both files on the server:
 
 (Experts and lookup table of the last two rows are from the research agent's header reads, not mine.)
 
-**Best pick: `mrfakename/Qwen3.8-Flash-Next-abliterated-GGUF`, folder `UD-Q4_K_XL`** (4 parts, 111.3 GB, not gated,
+**Best pick, queued 2026-11-29 09:37 (the user's choice): `mrfakename/Qwen3.8-Flash-Next-abliterated-GGUF`, folder `UD-Q4_K_XL`** (4 parts, 111.3 GB, not gated,
 made 2026-11-18). It is Unsloth's UD-Q4_K_XL with the uncensoring edit applied in place: one refusal direction at
 strength 1.6 projected out of `attn_output` (12 full-attention layers), `ssm_out` (36 linear-attention layers) and
 `ffn_down_shexp` (all 48); only those 96 tensors were dequantized, edited and requantized to their original types. The

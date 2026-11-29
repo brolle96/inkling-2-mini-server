@@ -8,7 +8,7 @@
 # by hand with setsid nohup), so two downloads never write to the same file.
 # What it prints goes to the journal: journalctl -u model-downloads
 M=/ai/models
-QUEUES="queue-uncensored queue-deepseek-coder queue-deepseek-q2k"
+QUEUES="queue-uncensored queue-deepseek-coder queue-deepseek-q2k queue-flashnext-abliterated"
 
 log() { echo "$(date '+%d %b %H:%M') $*"; }
 
