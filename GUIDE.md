@@ -1109,7 +1109,9 @@ What was found on the way (numbers in `bench/results.md`):
   DeepSWE 27.0; the Inkling card gives Inkling 79.2 / 71.6 / 48.2), so it is a weaker copy of a model already on disk.
   Only its `Q2_0` file (7.67 GB) runs here: our builds already have the Bonsai support (#29600), Q2_0 kernels and the
   Vulkan Hadamard kernels (#29772). The smaller packings (PTQ1_0, PQ2_0) need PrismML's fork, which has CUDA, Metal
-  and SYCL kernels only. Not downloaded.
+  and SYCL kernels only. Downloading since 29 Nov 19:36 (owner's choice): `Q2_0`, `Q2_0-mtp` (the same model plus
+  PrismML's MTP draft head) and `mmproj-BF16` (image input), 16.5 GB, into `/ai/models/Ternary-Bonsai-2.5-27B/` by
+  `/ai/models/queue-bonsai25.sh` (log `queue-bonsai25.log`); the script is removed once the files are in and checked.
 - Quality of the current Inkling file: mostly native precision; Unsloth reports divergence ~0.011 against their 8-bit
   version.* A 17.6 GB ggml-org file keeps all experts native with everything else 8-bit.*
 
