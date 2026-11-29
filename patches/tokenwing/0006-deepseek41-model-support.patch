@@ -1,0 +1,2660 @@
+diff --git a/common/chat.cpp b/common/chat.cpp
+index 420b8cf..e64f18d 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -439,6 +439,41 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
+             if (message.contains("tool_call_id")) {
+                 msg.tool_call_id = message.at("tool_call_id");
+             }
++            {
++                json extra = json::object();
++                for (const auto & [k, v] : message.items()) {
++                    if (k != "role" && k != "content" && k != "tool_calls" && k != "reasoning_content" &&
++                        k != "name" && k != "tool_call_id") {
++                        extra[k] = v;
++                    }
++                }
++                if (has_tool_calls) {
++                    // per tool call: keys besides type/function/id, and function keys besides name/arguments
++                    json tc_extra = json::array();
++                    bool any      = false;
++                    for (const auto & tool_call : message.at("tool_calls")) {
++                        json e = json::object();
++                        for (const auto & [k, v] : tool_call.items()) {
++                            if (k != "type" && k != "function" && k != "id") {
++                                e[k] = v;
++                            }
++                        }
++                        for (const auto & [k, v] : tool_call.at("function").items()) {
++                            if (k != "name" && k != "arguments") {
++                                e["function"][k] = v;
++                            }
++                        }
++                        any = any || !e.empty();
++                        tc_extra.push_back(e);
++                    }
++                    if (any) {
++                        extra["__tool_call_extras"] = tc_extra;
++                    }
++                }
++                if (!extra.empty()) {
++                    msg.extra_json = extra.dump();
++                }
++            }
+ 
+             msgs.push_back(msg);
+         }
+@@ -527,6 +562,50 @@ static json render_message_to_json(const std::vector<common_chat_msg> & msgs, co
+     return messages_inp_normalizer(c).normalize(messages);
+ }
+ 
++// DeepSeek V4.1 reads non-OpenAI message keys and joins content blocks with "\n\n" around images,
++// so keep media markers as separate text parts and restore the extra keys
++static json render_message_to_json_deepseek_v4_1(const std::vector<common_chat_msg> & msgs, const jinja::caps & c) {
++    json messages = json::array();
++    for (const auto & msg : msgs) {
++        json jmsg;
++        if (msg.contains_media() && msg.content.empty()) {
++            common_chat_msg typed = msg;
++            for (auto & part : typed.content_parts) {
++                part.type = "text";
++            }
++            jmsg = typed.to_json_oaicompat(/* concat_typed_text= */ false);
++        } else {
++            jmsg = msg.to_json_oaicompat(/* concat_typed_text= */ false);
++        }
++        if (!msg.extra_json.empty()) {
++            const json extra = json::parse(msg.extra_json);
++            for (const auto & [k, v] : extra.items()) {
++                if (k == "__tool_call_extras") {
++                    if (!jmsg.contains("tool_calls")) {
++                        continue;
++                    }
++                    auto & tcs = jmsg.at("tool_calls");
++                    for (size_t i = 0; i < tcs.size() && i < v.size(); i++) {
++                        for (const auto & [tk, tv] : v[i].items()) {
++                            if (tk == "function") {
++                                for (const auto & [fk, fv] : tv.items()) {
++                                    tcs[i]["function"][fk] = fv;
++                                }
++                            } else {
++                                tcs[i][tk] = tv;
++                            }
++                        }
++                    }
++                } else if (!jmsg.contains(k)) {
++                    jmsg[k] = v;
++                }
++            }
++        }
++        messages.push_back(std::move(jmsg));
++    }
++    return messages_inp_normalizer(c).normalize(messages);
++}
++
+ // DEPRECATED: only used in tests
+ json common_chat_msgs_to_json_oaicompat(const std::vector<common_chat_msg> & msgs, bool concat_typed_text) {
+     jinja::caps c;
+@@ -1205,11 +1284,13 @@ static common_chat_params_init_fn common_chat_template_detect_params_init(const
+     // DeepSeek V3.2/V4 format detection: template defines dsml_token and uses it for tool calls.
+     // The template source contains the token as a variable assignment, not as a literal in markup.
+     // V3.2 names the tool call block "function_calls", V4 names it "tool_calls".
+-    if (src.find("dsml_token") != std::string::npos &&
+-        src.find("DSML") != std::string::npos &&
+-        (src.find("function_calls") != std::string::npos ||
+-         src.find("tool_calls") != std::string::npos)) {
+-        LOG_DBG("Using specialized template: DeepSeek V3.2/V4\n");
++    // V4.1 tag names have a leading space and its template does not name the dsml_token variable.
++    if ((src.find("dsml_token") != std::string::npos &&
++         src.find("DSML") != std::string::npos &&
++         (src.find("function_calls") != std::string::npos ||
++          src.find("tool_calls") != std::string::npos)) ||
++        src.find("｜DSML｜ calls>") != std::string::npos) {
++        LOG_DBG("Using specialized template: DeepSeek V3.2/V4/V4.1\n");
+         return common_chat_params_init_deepseek_v3_2;
+     }
+ 
+@@ -1303,7 +1384,9 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+         workaround::trim_all_content(trimmed_messages);
+         messages_to_render = &trimmed_messages;
+     }
+-    params.messages              = render_message_to_json(*messages_to_render, tmpl.original_caps());
++    params.messages              = src.find("｜DSML｜ calls>") != std::string::npos ?
++                                       render_message_to_json_deepseek_v4_1(*messages_to_render, tmpl.original_caps()) :
++                                       render_message_to_json(*messages_to_render, tmpl.original_caps());
+     params.tool_choice           = inputs.tool_choice;
+     params.reasoning_format      = inputs.reasoning_format;
+     params.enable_thinking       = inputs.enable_thinking;
+diff --git a/common/chat.h b/common/chat.h
+index aace935..aa274e5 100644
+--- a/common/chat.h
++++ b/common/chat.h
+@@ -95,6 +95,8 @@ struct common_chat_msg {
+     std::string                               reasoning_content;
+     std::string                               tool_name;
+     std::string                               tool_call_id;
++    // non-OpenAI message keys as a JSON object string, only for templates that read them (DeepSeek V4.1)
++    std::string                               extra_json;
+ 
+     common_json to_json_oaicompat(bool concat_typed_text = false) const;
+ 
+diff --git a/common/parsers/deepseek.cpp b/common/parsers/deepseek.cpp
+index 7ee38ce..dac1807 100644
+--- a/common/parsers/deepseek.cpp
++++ b/common/parsers/deepseek.cpp
+@@ -1,4 +1,5 @@
+ #include "parsers.h"
++#include "log.h"
+ 
+ // The DeepSeek V4 reference implementation renders consecutive tool results into a single
+ // user block, ordered by the tool call order of the preceding assistant message (matched
+@@ -75,13 +76,30 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
+     // non-thinking generation prompt ends with a bare </think> instead of an empty
+     // <think></think> pair.
+     const bool is_v4 = tmpl.source().find("function_calls") == std::string::npos;
++    // V4.1: DSML tag names carry a leading space, e.g. <｜DSML｜ calls>
++    const bool is_v41 = is_v4 && tmpl.source().find("｜DSML｜ calls>") != std::string::npos;
+ 
+     std::optional<json> adjusted_messages;
+     if (is_v4) {
+         adjusted_messages = deepseek_v4_sort_tool_results(inputs.messages);
+     }
+ 
+-    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
++    // V4.1 can declare tools on a system message instead of top-level "tools": parse calls to those too.
++    json tools = inputs.tools;
++    if (is_v41 && !(tools.is_array() && !tools.empty()) && inputs.messages.is_array()) {
++        for (const auto & msg : inputs.messages) {
++            if (msg.value("role", "") == "system" && msg.contains("tools") && msg.at("tools").is_array()) {
++                if (!tools.is_array()) {
++                    tools = json::array();
++                }
++                for (const auto & tool : msg.at("tools")) {
++                    tools.push_back(tool);
++                }
++            }
++        }
++    }
++
++    auto has_tools           = tools.is_array() && !tools.empty();
+     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+@@ -90,17 +108,39 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
+     if (is_v4 && has_response_format) {
+         additional_context = json{ { "response_format", inputs.json_schema } };
+     }
++    // V4.1 raises on anything but low/high/max or 1-100: map minimal -> low, xhigh -> max, medium -> default
++    if (is_v41 && inputs.extra_context.is_object() && inputs.extra_context.contains("reasoning_effort") &&
++        inputs.extra_context.at("reasoning_effort").is_string()) {
++        const std::string effort = inputs.extra_context.at("reasoning_effort").get<std::string>();
++        json mapped;
++        if (effort == "minimal") {
++            mapped = "low";
++        } else if (effort == "xhigh") {
++            mapped = "max";
++        } else if (effort == "medium") {
++            mapped = nullptr;
++        }
++        if (effort == "minimal" || effort == "xhigh" || effort == "medium") {
++            LOG_DBG("%s: DeepSeek V4.1 reasoning_effort '%s' -> %s\n", __func__, effort.c_str(),
++                    mapped.is_null() ? "unset (template default)" : mapped.get<std::string>().c_str());
++            if (!additional_context.has_value()) {
++                additional_context = json::object();
++            }
++            (*additional_context)["reasoning_effort"] = mapped;
++        }
++    }
+ 
+     const std::string DSML         = "｜DSML｜";
+     const std::string THINK_START  = "<think>";
+     const std::string THINK_END    = "</think>";
+-    const std::string TC_BLOCK     = is_v4 ? "tool_calls" : "function_calls";
+-    const std::string FC_START     = "<" + DSML + TC_BLOCK + ">";
+-    const std::string FC_END       = "</" + DSML + TC_BLOCK + ">";
+-    const std::string INVOKE_START = "<" + DSML + "invoke";
+-    const std::string INVOKE_END   = "</" + DSML + "invoke>";
+-    const std::string PARAM_START  = "<" + DSML + "parameter";
+-    const std::string PARAM_END    = "</" + DSML + "parameter>";
++    const std::string TAG_SP       = is_v41 ? " " : "";
++    const std::string TC_BLOCK     = is_v41 ? "calls" : is_v4 ? "tool_calls" : "function_calls";
++    const std::string FC_START     = "<" + DSML + TAG_SP + TC_BLOCK + ">";
++    const std::string FC_END       = "</" + DSML + TAG_SP + TC_BLOCK + ">";
++    const std::string INVOKE_START = "<" + DSML + TAG_SP + "invoke";
++    const std::string INVOKE_END   = "</" + DSML + TAG_SP + "invoke>";
++    const std::string PARAM_START  = "<" + DSML + TAG_SP + "parameter";
++    const std::string PARAM_END    = "</" + DSML + TAG_SP + "parameter>";
+     const std::string GEN_PROMPT   = "<｜Assistant｜>";
+     const std::string TC_SEPARATOR = "\n\n";
+ 
+@@ -152,7 +192,7 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
+         // build tool call section first since we might need it in reasoning
+         auto tool_choice = p.choice();
+         if (has_tool_calls) {
+-            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
++            foreach_function(tools, [&](size_t tool_index, const json & tool) {
+                 const auto & function = tool.at("function");
+                 std::string  name     = function.at("name");
+ 
+@@ -223,7 +263,10 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
+         }
+ 
+         if (extract_reasoning && inputs.enable_thinking) {
+-            reasoning = p.optional(THINK_START + p.reasoning(p.until(THINK_END)) + THINK_END);
++            // V4.1 renders a continuation without reasoning as "<｜Assistant｜></think>" even in thinking mode,
++            // so consume the bare THINK_END too or it leaks into the content
++            reasoning = is_v41 ? p.optional((THINK_START + p.reasoning(p.until(THINK_END)) + THINK_END) | p.literal(THINK_END))
++                               : p.optional(THINK_START + p.reasoning(p.until(THINK_END)) + THINK_END);
+             reasoning_with_tc = THINK_START +
+                 p.reasoning(p.until_one_of({ TC_SEPARATOR + FC_START, FC_START, THINK_END })) +
+                 p.space() + obligatory_tool_calls;
+diff --git a/ggml/src/ggml-cpu/unary-ops.cpp b/ggml/src/ggml-cpu/unary-ops.cpp
+index 1d83444..f5d57d6 100644
+--- a/ggml/src/ggml-cpu/unary-ops.cpp
++++ b/ggml/src/ggml-cpu/unary-ops.cpp
+@@ -78,7 +78,7 @@ static inline float op_expm1(float x) {
+ }
+ 
+ static inline float op_softplus(float x) {
+-    return (x > 20.0f) ? x : logf(1.0f + expf(x));
++    return (x > 20.0f) ? x : log1pf(expf(x));
+ }
+ 
+ static inline float op_floor(float x) {
+diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
+index d015e7d..4e690ef 100644
+--- a/ggml/src/ggml-cuda/topk-moe.cu
++++ b/ggml/src/ggml-cuda/topk-moe.cu
+@@ -74,7 +74,7 @@ __device__ void sqrt_softplus_warp_inplace(float (&vals)[experts_per_thread], co
+     for (int i = 0; i < experts_per_thread; i++) {
+         const int  idx    = lane + i * WARP_SIZE;
+         const bool active = !use_limit || (idx < limit);
+-        vals[i]           = active ? sqrtf(vals[i] > 20.0f ? vals[i] : logf(1.0f + expf(vals[i]))) : -INFINITY;
++        vals[i]           = active ? sqrtf(vals[i] > 20.0f ? vals[i] : log1pf(expf(vals[i]))) : -INFINITY;
+     }
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
+index d42bb78..84b7b5b 100644
+--- a/ggml/src/ggml-cuda/unary.cu
++++ b/ggml/src/ggml-cuda/unary.cu
+@@ -93,7 +93,7 @@ static __device__ __forceinline__ float op_expm1(float x) {
+ }
+ 
+ static __device__ __forceinline__ float op_softplus(float x) {
+-    return (x > 20.0f) ? x : logf(1.0f + expf(x));
++    return (x > 20.0f) ? x : log1pf(expf(x));
+ }
+ 
+ static __device__ __forceinline__ float op_elu(float x) {
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 0f00713..ac18e1e 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -82,6 +82,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+     { LLM_ARCH_DEEPSEEK2OCR,     "deepseek2-ocr"    },
+     { LLM_ARCH_DEEPSEEK32,       "deepseek32"       },
+     { LLM_ARCH_DEEPSEEK4,        "deepseek4"        },
++    { LLM_ARCH_DEEPSEEK41,       "deepseek41"       },
+     { LLM_ARCH_CHATGLM,          "chatglm"          },
+     { LLM_ARCH_GLM4,             "glm4"             },
+     { LLM_ARCH_GLM4_MOE,         "glm4moe"          },
+@@ -297,6 +298,11 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_ATTENTION_INDEXER_TYPES,                "%s.attention.indexer.types"                },
+     { LLM_KV_ATTENTION_INDEXER_KPOOL,                "%s.attention.indexer.kpool"                },
+     { LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL,    "%s.attention.indexer.kpool_select_tail"    },
++    { LLM_KV_ATTENTION_INDEXER_SOURCE_LAYERS,          "%s.attention.indexer.source_layers"          },
++    { LLM_KV_ATTENTION_INDEXER_CANDIDATE_SOURCE_LAYER, "%s.attention.indexer.candidate_source_layer" },
++    { LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS, "%s.attention.indexer.candidate_top_k_blocks" },
++    { LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE,   "%s.attention.indexer.candidate_block_size"   },
++    { LLM_KV_ATTENTION_KV_SOURCE_LAYERS,               "%s.attention.kv_source_layers"               },
+     { LLM_KV_ATTENTION_OUTPUT_GROUP_COUNT,           "%s.attention.output_group_count"           },
+     { LLM_KV_ATTENTION_OUTPUT_LORA_RANK,             "%s.attention.output_lora_rank"             },
+     { LLM_KV_ATTENTION_COMPRESS_ROPE_FREQ_BASE,      "%s.attention.compress_rope_freq_base"      },
+@@ -309,6 +315,10 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_HYPER_CONNECTION_EPSILON,               "%s.hyper_connection.epsilon"               },
+     { LLM_KV_HYPER_CONNECTION_MAGNITUDE,             "%s.hyper_connection.magnitude"             },
+     { LLM_KV_HYPER_CONNECTION_LOW_RANK,              "%s.hyper_connection.low_rank"              },
++    { LLM_KV_HYPER_CONNECTION_SINGLE_PASS,           "%s.hyper_connection.single_pass"           },
++
++    { LLM_KV_ENGRAM_PAD_TOKEN_ID,                    "%s.engram.pad_token_id"                    },
++    { LLM_KV_ENGRAM_TOKEN_MAP,                       "%s.engram.token_map"                       },
+ 
+     { LLM_KV_PLE_LAYERS,                             "%s.ple.layers"                             },
+     { LLM_KV_PLE_NGRAM_SIZE,                         "%s.ple.ngram_size"                         },
+@@ -721,6 +731,8 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_DSPARK_MARKOV_W1,                       "markov_w1" },
+     { LLM_TENSOR_DSPARK_MARKOV_W2,                       "markov_w2" },
+     { LLM_TENSOR_DSPARK_CONF_PROJ,                       "conf_proj" },
++    { LLM_TENSOR_ENGRAM_KV,                              "blk.%d.engram_kv" },
++    { LLM_TENSOR_ENGRAM_GATE,                            "blk.%d.engram_gate" },
+     { LLM_TENSOR_DFLASH_ATTN_CONV_BASE,                  "blk.%d.attn_conv_base" },
+     { LLM_TENSOR_DFLASH_ATTN_CONV_PROJ,                  "blk.%d.attn_conv_proj" },
+     { LLM_TENSOR_DFLASH_FFN_CONV_BASE,                   "blk.%d.ffn_conv_base" },
+@@ -1034,6 +1046,8 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_DSPARK_MARKOV_W1,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
+     {LLM_TENSOR_DSPARK_MARKOV_W2,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_DSPARK_CONF_PROJ,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_ENGRAM_KV,                  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_ENGRAM_GATE,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_DFLASH_ATTN_CONV_BASE,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_DFLASH_ATTN_CONV_PROJ,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_DFLASH_FFN_CONV_BASE,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+@@ -1150,6 +1164,7 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
+         case LLM_ARCH_QWEN35MOE:
+         case LLM_ARCH_QWEN4EXP:
+         case LLM_ARCH_DEEPSEEK4:
++        case LLM_ARCH_DEEPSEEK41:
+         case LLM_ARCH_MINIMAX_01:
+             return true;
+         default:
+@@ -1176,6 +1191,7 @@ bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
+         case LLM_ARCH_QWEN35MOE:
+         case LLM_ARCH_QWEN4EXP:
+         case LLM_ARCH_DEEPSEEK4:
++        case LLM_ARCH_DEEPSEEK41:
+         case LLM_ARCH_NEMOTRON_H:
+         case LLM_ARCH_NEMOTRON_H_MOE:
+         case LLM_ARCH_LFM2:
+@@ -1192,6 +1208,7 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
+     switch (arch) {
+         case LLM_ARCH_COGVLM:
+         case LLM_ARCH_DEEPSEEK4:
++        case LLM_ARCH_DEEPSEEK41:
+         case LLM_ARCH_GRANITE_SWITCH:
+         case LLM_ARCH_EAGLE3:
+         case LLM_ARCH_DFLASH:
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index f897324..7e2d4a8 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -87,6 +87,7 @@ enum llm_arch {
+     LLM_ARCH_DEEPSEEK2OCR,
+     LLM_ARCH_DEEPSEEK32,
+     LLM_ARCH_DEEPSEEK4,
++    LLM_ARCH_DEEPSEEK41,
+     LLM_ARCH_CHATGLM,
+     LLM_ARCH_GLM4,
+     LLM_ARCH_GLM4_MOE,
+@@ -302,6 +303,11 @@ enum llm_kv {
+     LLM_KV_ATTENTION_INDEXER_TYPES,
+     LLM_KV_ATTENTION_INDEXER_KPOOL,
+     LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL,
++    LLM_KV_ATTENTION_INDEXER_SOURCE_LAYERS,
++    LLM_KV_ATTENTION_INDEXER_CANDIDATE_SOURCE_LAYER,
++    LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS,
++    LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE,
++    LLM_KV_ATTENTION_KV_SOURCE_LAYERS,
+     LLM_KV_ATTENTION_OUTPUT_GROUP_COUNT,
+     LLM_KV_ATTENTION_OUTPUT_LORA_RANK,
+     LLM_KV_ATTENTION_COMPRESS_ROPE_FREQ_BASE,
+@@ -314,6 +320,10 @@ enum llm_kv {
+     LLM_KV_HYPER_CONNECTION_EPSILON,
+     LLM_KV_HYPER_CONNECTION_MAGNITUDE,
+     LLM_KV_HYPER_CONNECTION_LOW_RANK,
++    LLM_KV_HYPER_CONNECTION_SINGLE_PASS,
++
++    LLM_KV_ENGRAM_PAD_TOKEN_ID,
++    LLM_KV_ENGRAM_TOKEN_MAP,
+ 
+     LLM_KV_PLE_LAYERS,
+     LLM_KV_PLE_NGRAM_SIZE,
+@@ -727,6 +737,8 @@ enum llm_tensor {
+     LLM_TENSOR_DSPARK_MARKOV_W1,
+     LLM_TENSOR_DSPARK_MARKOV_W2,
+     LLM_TENSOR_DSPARK_CONF_PROJ,
++    LLM_TENSOR_ENGRAM_KV,
++    LLM_TENSOR_ENGRAM_GATE,
+     LLM_TENSOR_DFLASH_ATTN_CONV_BASE,
+     LLM_TENSOR_DFLASH_ATTN_CONV_PROJ,
+     LLM_TENSOR_DFLASH_FFN_CONV_BASE,
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index f04bc7b..9ea517d 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4279,6 +4279,7 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
+         model.arch == LLM_ARCH_QWEN35MOE ||
+         model.arch == LLM_ARCH_QWEN4EXP ||
+         model.arch == LLM_ARCH_DEEPSEEK4 ||
++        model.arch == LLM_ARCH_DEEPSEEK41 ||
+         (model.arch == LLM_ARCH_DFLASH && model.hparams.dsv4_hc_mult > 0) ||
+         model.arch == LLM_ARCH_NANBEIGE ||
+         model.arch == LLM_ARCH_MINIMAX_01 ||
+@@ -6548,7 +6549,7 @@ llama_context * llama_init_from_model(
+         }
+     }
+ 
+-    if ((model->hparams.is_mla() || model->arch == LLM_ARCH_DEEPSEEK4) && params.type_k != params.type_v) {
++    if ((model->hparams.is_mla() || model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41) && params.type_k != params.type_v) {
+         LLAMA_LOG_ERROR("%s: model does not support different K (%s) and V (%s) cache types\n", __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
+         return nullptr;
+     }
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index e58fd6d..f1ac22b 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1992,7 +1992,7 @@ ggml_tensor * llm_graph_context::build_ffn(
+                     const float limit = hparams.swiglu_clamp_shexp[il];
+                     constexpr float eps = 1e-6f;
+                     if (limit > eps) {
+-                        if (arch == LLM_ARCH_DEEPSEEK4 || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0)) {
++                        if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0)) {
+                             cur = ggml_swiglu_clamp(ctx0, cur, tmp, limit);
+                         } else {
+                             tmp = ggml_clamp(ctx0, tmp, -limit, limit);
+@@ -2789,8 +2789,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
+         cb(weights_sum, "ffn_moe_weights_sum", il);
+ 
+-        // Avoid division by zero, clamp to smallest number representable by F16
+-        weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
++        if (arch == LLM_ARCH_DEEPSEEK41) {
++            // model.py Gate.forward: weights / (sum + 1e-20); the sum can fall below the F16 clamp below
++            weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, 1e-20f);
++        } else {
++            // Avoid division by zero, clamp to smallest number representable by F16
++            weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
++        }
+         cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
+ 
+         weights = ggml_div(ctx0, weights, weights_sum); // [n_expert_used, n_tokens]
+@@ -3008,7 +3013,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+                         const float limit = hparams.swiglu_clamp_exp[il];
+                         constexpr float eps = 1e-6f;
+                         if (limit > eps) {
+-                            if (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4) {
++                            if (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4) {
+                                 cur = ggml_swiglu_clamp(ctx0, cur, up, limit);
+                             } else {
+                                 up = ggml_clamp(ctx0, up, -limit, limit);
+@@ -3236,7 +3241,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         ggml_tensor * act = nullptr;
+         const float limit = il >= 0 ? hparams.swiglu_clamp_exp[il] : 0.0f;
+         if (limit > 1e-6f) {   // the host path's clamp for a separate gate tensor (llm_graph_context::build_moe_ffn above)
+-            if (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4) {
++            if (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4) {
+                 act = ggml_swiglu_clamp(ctx0, g, u, limit);
+             } else {
+                 // the CUDA clamp and silu kernels read their input as one flat array, so the halves of the merged
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+index 3fe3b27..40896af 100644
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -10,8 +10,8 @@
+ // bump if necessary
+ #define LLAMA_MAX_LAYERS  512
+ #define LLAMA_MAX_EXPERTS 1024 // Kimi K3
+-#define LLAMA_MAX_PLE_NGRAM 8  // qwen4exp
+-#define LLAMA_MAX_PLE_HEADS 64 // qwen4exp
++#define LLAMA_MAX_PLE_NGRAM 8  // qwen4exp, deepseek41 (all hash modules)
++#define LLAMA_MAX_PLE_HEADS 64 // qwen4exp, deepseek41 (all hash modules)
+ 
+ enum llama_expert_gating_func_type {
+     LLAMA_EXPERT_GATING_FUNC_TYPE_NONE           = 0,
+@@ -305,12 +305,20 @@ struct llama_hparams {
+     uint32_t dsv4_o_group_count        = 0;
+     uint32_t dsv4_o_lora_rank          = 0;
+     uint32_t dsv4_hc_mult              = 0;
++    bool     dsv4_hc_single_pass       = false; // DeepSeek-V4.1 DSpark draft: lagged pre-mix, no hc_head
+     uint32_t dsv4_hc_sinkhorn_iters    = 0;
+     uint32_t dsv4_hash_layer_count     = 0;
+     float    dsv4_compress_rope_base   = 0.0f;
+     float    dsv4_hc_eps               = 0.0f;
+     std::array<uint32_t, LLAMA_MAX_LAYERS> dsv4_compress_ratios;
+ 
++    // deepseek41
++    std::array<int32_t, LLAMA_MAX_LAYERS> dsv41_kv_src;   // layer whose compressed KV this layer reads, -1 = none
++    std::array<int32_t, LLAMA_MAX_LAYERS> dsv41_topk_src; // layer whose top-k this layer uses, -1 = none
++    int32_t  dsv41_cand_src         = -1;    // -1 = no candidate block selection
++    uint32_t dsv41_cand_topk_blocks = 0;
++    uint32_t dsv41_cand_block_size  = 0;
++
+     // 0 = full rank (DeepSeek-V4)
+     uint32_t hc_low_rank = 0;
+ 
+@@ -329,6 +337,8 @@ struct llama_hparams {
+     llama_token ple_embd_token   = LLAMA_TOKEN_NULL;
+     // hash constant sets, stored back to back: 1 shared by all PLE layers (qwen4exp), or 1 per PLE layer in layer order (deepseek41)
+     uint32_t ple_n_modules       = 1;
++    // deepseek41 Engram: the token that pads the n-gram history, an index into llama_model::engram_token_map
++    uint32_t engram_pad_id       = 0;
+     // the file lists PLE layer indices, so this is never a per-layer gguf array and can hold one bit per layer
+     std::bitset<LLAMA_MAX_LAYERS> is_ple_impl;
+     // the hash multipliers reach ~2e13 and have to stay 64-bit
+diff --git a/src/llama-kv-cache-dsv4.cpp b/src/llama-kv-cache-dsv4.cpp
+index 2217b6b..839c0ce 100644
+--- a/src/llama-kv-cache-dsv4.cpp
++++ b/src/llama-kv-cache-dsv4.cpp
+@@ -332,12 +332,24 @@ static void dsv4_state_read_tensor_streams(
+     }
+ }
+ 
++// serialized compressed-KV layers: all except per-device mirrors (kv_src[il] != il), refilled from their source on read
++static std::vector<uint32_t> dsv4_k_cache_state_layers(const llama_kv_cache * kv, const std::vector<int32_t> & kv_src) {
++    std::vector<uint32_t> res;
++    for (uint32_t il : kv->get_layer_ids()) {
++        if (kv_src[il] == (int32_t) il) {
++            res.push_back(il);
++        }
++    }
++    return res;
++}
++
+ static void dsv4_state_write_k_cache(
+         llama_io_write_i    & io,
+         const llama_kv_cache * kv,
+         llama_seq_id          seq_id,
+         llama_state_seq_flags flags,
+-        uint32_t              n_rows) {
++        uint32_t              n_rows,
++        const std::vector<int32_t> & kv_src) {
+     GGML_UNUSED(flags);
+ 
+     uint32_t s0;
+@@ -346,7 +358,8 @@ static void dsv4_state_write_k_cache(
+ 
+     const uint32_t version = DSV4_K_CACHE_STATE_VER;
+     const uint32_t kv_size = kv->get_size();
+-    const auto layer_ids = kv->get_layer_ids();
++    // mirrors are never serialized, so the state format does not depend on the split
++    const auto layer_ids = dsv4_k_cache_state_layers(kv, kv_src);
+     const uint32_t n_layer = layer_ids.size();
+ 
+     if (n_rows > kv_size) {
+@@ -368,7 +381,8 @@ static void dsv4_state_read_k_cache(
+         llama_io_read_i  & io,
+         llama_kv_cache   * kv,
+         llama_seq_id       seq_id,
+-        llama_state_seq_flags flags) {
++        llama_state_seq_flags flags,
++        const std::vector<int32_t> & kv_src) {
+     GGML_UNUSED(flags);
+ 
+     uint32_t version;
+@@ -398,7 +412,7 @@ static void dsv4_state_read_k_cache(
+     uint32_t s0;
+     dsv4_state_dst_stream_range(kv->get_n_stream(), seq_id, ns, s0);
+ 
+-    const auto layer_ids = kv->get_layer_ids();
++    const auto layer_ids = dsv4_k_cache_state_layers(kv, kv_src);
+     if (n_layer_ref != layer_ids.size()) {
+         throw std::runtime_error("DSV4 K-cache layer count mismatch");
+     }
+@@ -412,6 +426,25 @@ static void dsv4_state_read_k_cache(
+ 
+         dsv4_state_read_tensor_streams(io, kv->get_k_storage(il), kv_size, n_rows_ref, s0, ns);
+     }
++
++    if (n_rows_ref == 0) {
++        return;
++    }
++
++    // refill the mirrors from their sources; a mirror gets the same rows as its source, so a whole copy is exact
++    for (uint32_t il : kv->get_layer_ids()) {
++        const int32_t src = kv_src[il];
++        if (src == (int32_t) il) {
++            continue;
++        }
++        ggml_tensor * t_src = kv->get_k_storage(src);
++        ggml_tensor * t_dst = kv->get_k_storage(il);
++        if (t_src->type != t_dst->type || !ggml_are_same_shape(t_src, t_dst)) {
++            throw std::runtime_error("DSV4 K-cache mirror layout mismatch");
++        }
++
++        ggml_backend_tensor_copy(t_src, t_dst);
++    }
+ }
+ 
+ static std::string dsv4_plan_positions(const std::vector<int32_t> & values) {
+@@ -431,6 +464,7 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
+         const llama_ubatch & ubatch,
+         uint32_t ratio,
+         bool overlap,
++        bool pad_blocks,
+         uint32_t state_size,
+         uint32_t kv_size,
+         uint32_t n_stream,
+@@ -547,7 +581,7 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
+         }
+     }
+ 
+-    if (ratio == DSV4_CSA_RATIO && !plan.state_pos.empty()) {
++    if (pad_blocks && !plan.state_pos.empty()) {
+         assert(kv_size > 0);
+ 
+         // Pad each stream to the reserve plan's block count.
+@@ -602,7 +636,7 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
+         }
+     }
+ 
+-    if (ratio == DSV4_HCA_RATIO && !plan.state_pos.empty() && plan.state_write_idxs.empty()) {
++    if (!pad_blocks && !plan.state_pos.empty() && plan.state_write_idxs.empty()) {
+         assert(kv_size > 0);
+         // the last slot must not be live, or the dummy write would corrupt it;
+         // a full stream implies a completed block, which implies real writes
+@@ -743,6 +777,7 @@ static std::vector<llama_kv_cache_dsv4_context::comp_plan> dsv4_build_comp_plans
+         const std::vector<llama_ubatch> & ubatches,
+         uint32_t ratio,
+         bool overlap,
++        bool pad_blocks,
+         uint32_t state_size,
+         uint32_t kv_size,
+         uint32_t n_stream,
+@@ -754,7 +789,7 @@ static std::vector<llama_kv_cache_dsv4_context::comp_plan> dsv4_build_comp_plans
+     // the first ubatch touching a seq consumes its rollback restore
+     std::vector<uint32_t> rs(rs_idx);
+     for (const llama_ubatch & ubatch : ubatches) {
+-        plans.push_back(dsv4_build_comp_plan(ubatch, ratio, overlap, state_size, kv_size, n_stream, n_rs_seq, rs));
++        plans.push_back(dsv4_build_comp_plan(ubatch, ratio, overlap, pad_blocks, state_size, kv_size, n_stream, n_rs_seq, rs));
+ 
+         for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+             const llama_seq_id seq_id = ubatch.seq_id_unq[s];
+@@ -1050,6 +1085,10 @@ uint32_t llama_dsv4_comp_state::get_ratio() const {
+     return ratio;
+ }
+ 
++bool llama_dsv4_comp_state::is_overlap() const {
++    return state_size == 2*ratio;
++}
++
+ uint32_t llama_dsv4_comp_state::get_state_size() const {
+     return state_size;
+ }
+@@ -1250,6 +1289,23 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
+             v_trans, offload, swa_full, unified_raw, kv_size, n_seq_max, n_ubatch,
+             nullptr, filter_raw, reuse, nullptr);
+ 
++    // V4.1: CSA slot = ratio 2, HCA slot = ratio 1, no overlap and no indexer compressor; the index K is stored
++    // next to the compressed KV ([kv | index K]) and only the KV source layers own rows
++    const bool is_v41 = model.arch == LLM_ARCH_DEEPSEEK41;
++    const uint32_t ratio_csa = is_v41 ? 2u : DSV4_CSA_RATIO;
++    const uint32_t ratio_hca = is_v41 ? 1u : DSV4_HCA_RATIO;
++
++    if (is_v41) {
++        const uint32_t n_embd_comp = model.hparams.n_embd_head_k() + model.hparams.indexer_head_size;
++        for (llama_hparams * hp : { &hparams_csa, &hparams_hca }) {
++            std::fill(hp->n_head_kv_arr.begin(), hp->n_head_kv_arr.end(), 1);
++            hp->n_embd_head_k_full = n_embd_comp;
++            hp->n_embd_head_v_full = n_embd_comp;
++            hp->n_embd_head_k_swa  = n_embd_comp;
++            hp->n_embd_head_v_swa  = n_embd_comp;
++        }
++    }
++
+     dsv4_make_k_only(hparams_csa);
+     dsv4_make_k_only(hparams_hca);
+ 
+@@ -1261,12 +1317,50 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
+     hparams_lid.rope_type          = LLAMA_ROPE_TYPE_NEOX;
+     dsv4_make_k_only(hparams_lid);
+ 
++    // V4.1 cross-layer KV sharing: a compressed layer reads the storage of its kv source or, when the source is on
++    // another device (layer split), of a per-device mirror fed with the source's new rows, so the whole cache never
++    // crosses devices. no mirrors without offload
++    const uint32_t n_layer = model.hparams.n_layer();
++    comp_read.assign(n_layer, -1);
++    comp_il_src.resize(n_layer);
++    for (uint32_t il = 0; il < n_layer; ++il) {
++        const int32_t src = is_v41 ? model.hparams.dsv41_kv_src[il] : (int32_t) il;
++        comp_il_src[il] = src >= 0 ? src : (int32_t) il;
++        if (model.hparams.dsv4_compress_ratios[il] == 0) {
++            continue;
++        }
++        comp_read[il] = src;
++        if (src == (int32_t) il || !offload || model.dev_layer(src) == model.dev_layer(il)) {
++            continue;
++        }
++        // the first layer of this source on this device holds the mirror
++        comp_read[il] = il;
++        for (int32_t j = src + 1; j < (int32_t) il; ++j) {
++            if (comp_read[j] == j && comp_il_src[j] == src && model.dev_layer(j) == model.dev_layer(il)) {
++                comp_read[il] = j;
++                break;
++            }
++        }
++    }
++
++    // compressed-KV storage: kv sources and mirrors; compressor state: kv sources only
++    const auto is_comp_owner = [&](int32_t il, uint32_t ratio) {
++        return model.hparams.dsv4_compress_ratios[il] == ratio && comp_read[il] == (int32_t) il;
++    };
++
++    const auto is_state_owner = [&](int32_t il, uint32_t ratio) {
++        if (model.hparams.dsv4_compress_ratios[il] != ratio) {
++            return false;
++        }
++        return !is_v41 || model.hparams.dsv41_kv_src[il] == il;
++    };
++
+     const layer_filter_cb filter_csa = [&](int32_t il) {
+         if (filter && !filter(il)) {
+             return false;
+         }
+ 
+-        return model.hparams.dsv4_compress_ratios[il] == DSV4_CSA_RATIO;
++        return is_comp_owner(il, ratio_csa);
+     };
+ 
+     const layer_filter_cb filter_hca = [&](int32_t il) {
+@@ -1274,52 +1368,67 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
+             return false;
+         }
+ 
+-        return model.hparams.dsv4_compress_ratios[il] == DSV4_HCA_RATIO;
++        return is_comp_owner(il, ratio_hca);
++    };
++
++    const layer_filter_cb filter_csa_state = [&](int32_t il) {
++        return (!filter || filter(il)) && is_state_owner(il, ratio_csa);
++    };
++
++    const layer_filter_cb filter_hca_state = [&](int32_t il) {
++        return (!filter || filter(il)) && is_state_owner(il, ratio_hca);
++    };
++
++    const layer_filter_cb filter_lid = [&](int32_t il) {
++        return !is_v41 && filter_csa(il);
+     };
+ 
+     const bool unified_compressed = false;
+ 
+     LLAMA_LOG_INFO("%s: creating DSV4 CSA compressed KV cache, size = %u cells\n",
+-            __func__, dsv4_comp_size(kv_size, DSV4_CSA_RATIO));
++            __func__, dsv4_comp_size(kv_size, ratio_csa));
+ 
+     kv_csa = std::make_unique<llama_kv_cache>(
+             model, no_alloc, hparams_csa, type_k, type_v,
+-            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, DSV4_CSA_RATIO), 256u), n_seq_max,
++            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa), 256u), n_seq_max,
+             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_csa, nullptr, nullptr);
+ 
+     LLAMA_LOG_INFO("%s: creating DSV4 HCA compressed KV cache, size = %u cells\n",
+-            __func__, dsv4_comp_size(kv_size, DSV4_HCA_RATIO));
++            __func__, dsv4_comp_size(kv_size, ratio_hca));
+ 
+     kv_hca = std::make_unique<llama_kv_cache>(
+             model, no_alloc, hparams_hca, type_k, type_v,
+-            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, DSV4_HCA_RATIO), 256u), n_seq_max,
++            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_hca), 256u), n_seq_max,
+             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_hca, nullptr, nullptr);
+ 
+     LLAMA_LOG_INFO("%s: creating DSV4 lightning-indexer KV cache, size = %u cells\n",
+-            __func__, dsv4_comp_size(kv_size, DSV4_CSA_RATIO));
++            __func__, dsv4_comp_size(kv_size, ratio_csa));
+ 
+     kv_lid = std::make_unique<llama_kv_cache>(
+             model, no_alloc, hparams_lid, type_k, type_v,
+-            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, DSV4_CSA_RATIO), 256u), n_seq_max,
+-            0, LLAMA_SWA_TYPE_NONE, nullptr, filter_csa, nullptr, nullptr);
++            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa), 256u), n_seq_max,
++            0, LLAMA_SWA_TYPE_NONE, nullptr, filter_lid, nullptr, nullptr);
+ 
+     LLAMA_LOG_INFO("%s: creating DSV4 CSA compressor state\n", __func__);
+ 
++    const uint32_t csa_state_size = is_v41 ? ratio_csa : 2*ratio_csa;
++    const uint32_t csa_state_embd = is_v41 ? model.hparams.n_embd_head_k() : 2*model.hparams.n_embd_head_k();
++
+     csa_state = std::make_unique<llama_dsv4_comp_state>(
+-            model, no_alloc, offload, unified_compressed, n_seq_max, DSV4_CSA_RATIO, 2*DSV4_CSA_RATIO,
+-            2*model.hparams.n_embd_head_k(), n_rs_seq, "csa", filter_csa);
++            model, no_alloc, offload, unified_compressed, n_seq_max, ratio_csa, csa_state_size,
++            csa_state_embd, n_rs_seq, "csa", filter_csa_state);
+ 
+     LLAMA_LOG_INFO("%s: creating DSV4 HCA compressor state\n", __func__);
+ 
+     hca_state = std::make_unique<llama_dsv4_comp_state>(
+-            model, no_alloc, offload, unified_compressed, n_seq_max, DSV4_HCA_RATIO, DSV4_HCA_RATIO,
+-            model.hparams.n_embd_head_k(), n_rs_seq, "hca", filter_hca);
++            model, no_alloc, offload, unified_compressed, n_seq_max, ratio_hca, ratio_hca,
++            model.hparams.n_embd_head_k(), n_rs_seq, "hca", filter_hca_state);
+ 
+     LLAMA_LOG_INFO("%s: creating DSV4 lightning-indexer compressor state\n", __func__);
+ 
+     lid_state = std::make_unique<llama_dsv4_comp_state>(
+             model, no_alloc, offload, unified_compressed, n_seq_max, DSV4_CSA_RATIO, 2*DSV4_CSA_RATIO,
+-            2*model.hparams.indexer_head_size, n_rs_seq, "lid", filter_csa);
++            2*model.hparams.indexer_head_size, n_rs_seq, "lid", filter_lid);
+ 
+     // DSV4 attention reads compressed-K / compressor-state rows that the current
+     // graph does not necessarily overwrite; uninitialized buffer contents would
+@@ -1328,12 +1437,76 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
+     clear_compressed(-1, true);
+ }
+ 
++// Engram hashes the n-gram ending at each token, so a token shared by several sequences (llama-batched prompt)
++// is well-defined only if all of them agree on its predecessors; returns false (and logs) otherwise
++static bool dsv41_shared_history_ok(const llama_batch & batch, const llama_kv_cache * kv, uint32_t n_hist) {
++    if (n_hist == 0 || !batch.token || !batch.n_seq_id) {
++        return true;
++    }
++
++    bool any_shared = false;
++    for (int32_t i = 0; i < batch.n_tokens && !any_shared; ++i) {
++        any_shared = batch.n_seq_id[i] > 1;
++    }
++    if (!any_shared) {
++        return true;
++    }
++
++    std::map<std::pair<llama_seq_id, llama_pos>, llama_token> in_batch;
++    for (int32_t i = 0; i < batch.n_tokens; ++i) {
++        for (int32_t s = 0; s < batch.n_seq_id[i]; ++s) {
++            in_batch[{ batch.seq_id[i][s], batch.pos[i] }] = batch.token[i];
++        }
++    }
++
++    const auto tok_at = [&](llama_seq_id seq_id, llama_pos p) -> llama_token {
++        // batch first: the batch continues the cache
++        auto it = in_batch.upper_bound({ seq_id, p });
++        if (it != in_batch.begin()) {
++            --it;
++            if (it->first.first == seq_id) {
++                return it->second;
++            }
++        }
++        return kv ? kv->get_cells(seq_id).seq_pos_tok_le(seq_id, p) : LLAMA_TOKEN_NULL;
++    };
++
++    for (int32_t i = 0; i < batch.n_tokens; ++i) {
++        if (batch.n_seq_id[i] <= 1) {
++            continue;
++        }
++        for (uint32_t d = 1; d <= n_hist; ++d) {
++            const llama_pos p = batch.pos[i] - (llama_pos) d;
++            if (p < 0) {
++                break;
++            }
++            const llama_token t0 = tok_at(batch.seq_id[i][0], p);
++            for (int32_t s = 1; s < batch.n_seq_id[i]; ++s) {
++                const llama_token ts = tok_at(batch.seq_id[i][s], p);
++                if (ts != t0) {
++                    LLAMA_LOG_ERROR("%s: token %d at pos %d is shared by seq %d and seq %d, whose Engram n-gram histories "
++                            "differ at pos %d (%d vs %d); decode such tokens per sequence\n", __func__,
++                            i, batch.pos[i], batch.seq_id[i][0], batch.seq_id[i][s], p, t0, ts);
++                    return false;
++                }
++            }
++        }
++    }
++
++    return true;
++}
++
+ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
+             llama_batch_allocr & balloc,
+             uint32_t n_ubatch,
+             bool embd_all) {
+     GGML_UNUSED(embd_all);
+ 
++    if (hparams_raw.ple_n_heads > 0 &&
++        !dsv41_shared_history_ok(balloc.get_batch(), kv_raw->get_swa(), hparams_raw.ple_ngram_size - 1)) {
++        return std::make_unique<llama_kv_cache_dsv4_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
++    }
++
+     const bool raw_per_seq  = kv_raw->get_base()->get_n_stream() != 1;
+     const bool comp_per_seq = csa_state->get_n_stream() > 1;
+     const bool has_coupled = dsv4_batch_has_coupled(balloc.get_batch());
+@@ -1464,9 +1637,9 @@ bool llama_kv_cache_dsv4::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
+             bool res = true;
+ 
+             res = res & kv_raw->seq_rm(seq_id, p0, -1);
+-            res = res & kv_csa->seq_rm(seq_id, p0/DSV4_CSA_RATIO, -1);
+-            res = res & kv_hca->seq_rm(seq_id, p0/DSV4_HCA_RATIO, -1);
+-            res = res & kv_lid->seq_rm(seq_id, p0/DSV4_CSA_RATIO, -1);
++            res = res & kv_csa->seq_rm(seq_id, p0/csa_state->get_ratio(), -1);
++            res = res & kv_hca->seq_rm(seq_id, p0/hca_state->get_ratio(), -1);
++            res = res & kv_lid->seq_rm(seq_id, p0/lid_state->get_ratio(), -1);
+ 
+             return res;
+         }
+@@ -1602,15 +1775,15 @@ void llama_kv_cache_dsv4::state_write(llama_io_write_i & io, llama_seq_id seq_id
+ 
+         //FIXME : note that we conflate token positions with rows, which is not true for multi-modal case.
+         const uint32_t n_rows_csa = seq_id >= 0 ?
+-            dsv4_state_n_used_k_rows(pos_max, DSV4_CSA_RATIO, kv_csa->get_size()) : kv_csa->get_size();
++            dsv4_state_n_used_k_rows(pos_max, csa_state->get_ratio(), kv_csa->get_size()) : kv_csa->get_size();
+         const uint32_t n_rows_hca = seq_id >= 0 ?
+-            dsv4_state_n_used_k_rows(pos_max, DSV4_HCA_RATIO, kv_hca->get_size()) : kv_hca->get_size();
++            dsv4_state_n_used_k_rows(pos_max, hca_state->get_ratio(), kv_hca->get_size()) : kv_hca->get_size();
+         const uint32_t n_rows_lid = seq_id >= 0 ?
+-            dsv4_state_n_used_k_rows(pos_max, DSV4_CSA_RATIO, kv_lid->get_size()) : kv_lid->get_size();
++            dsv4_state_n_used_k_rows(pos_max, lid_state->get_ratio(), kv_lid->get_size()) : kv_lid->get_size();
+ 
+-        dsv4_state_write_k_cache(io, kv_csa.get(), seq_id, flags, n_rows_csa);
+-        dsv4_state_write_k_cache(io, kv_hca.get(), seq_id, flags, n_rows_hca);
+-        dsv4_state_write_k_cache(io, kv_lid.get(), seq_id, flags, n_rows_lid);
++        dsv4_state_write_k_cache(io, kv_csa.get(), seq_id, flags, n_rows_csa, comp_il_src);
++        dsv4_state_write_k_cache(io, kv_hca.get(), seq_id, flags, n_rows_hca, comp_il_src);
++        dsv4_state_write_k_cache(io, kv_lid.get(), seq_id, flags, n_rows_lid, comp_il_src);
+     }
+ 
+     csa_state->state_write(io, seq_id, flags, rs_idx);
+@@ -1648,9 +1821,9 @@ void llama_kv_cache_dsv4::state_read(llama_io_read_i & io, llama_seq_id seq_id,
+     if (!partial_only) {
+         clear_compressed(seq_id, true);
+ 
+-        dsv4_state_read_k_cache(io, kv_csa.get(), seq_id, flags);
+-        dsv4_state_read_k_cache(io, kv_hca.get(), seq_id, flags);
+-        dsv4_state_read_k_cache(io, kv_lid.get(), seq_id, flags);
++        dsv4_state_read_k_cache(io, kv_csa.get(), seq_id, flags, comp_il_src);
++        dsv4_state_read_k_cache(io, kv_hca.get(), seq_id, flags, comp_il_src);
++        dsv4_state_read_k_cache(io, kv_lid.get(), seq_id, flags, comp_il_src);
+     }
+ 
+     csa_state->state_read(io, seq_id, flags);
+@@ -1693,6 +1866,10 @@ llama_dsv4_comp_state * llama_kv_cache_dsv4::get_lid_state() const {
+     return lid_state.get();
+ }
+ 
++int32_t llama_kv_cache_dsv4::get_comp_read_layer(int32_t il) const {
++    return comp_read[il];
++}
++
+ uint32_t llama_kv_cache_dsv4::get_n_rs_seq() const {
+     return n_rs_seq;
+ }
+@@ -1921,6 +2098,11 @@ void llama_kv_cache_dsv4_raw_context::set_input_kq_mask(ggml_tensor * dst, const
+     kv_swa->set_input_kq_mask(dst, ubatch, causal_attn);
+ }
+ 
++void llama_kv_cache_dsv4_raw_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
++    GGML_ASSERT(kv_swa != nullptr);
++    kv_swa->get_prev_tokens(ubatch, n, res);
++}
++
+ void llama_kv_cache_dsv4_raw_context::set_input_k_rot(ggml_tensor * dst) const {
+     kv_swa->set_input_k_rot(dst);
+ }
+@@ -2005,7 +2187,8 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
+     reserve_plans(true),
+     status(llama_memory_status_combine(
+                 llama_memory_status_combine(ctx_raw->get_status(), ctx_csa_mem->get_status()),
+-                llama_memory_status_combine(ctx_hca_mem->get_status(), ctx_lid_mem->get_status()))) {
++                llama_memory_status_combine(ctx_hca_mem->get_status(), ctx_lid_mem->get_status()))),
++    kv(kv) {
+ }
+ 
+ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
+@@ -2030,7 +2213,8 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
+                     llama_memory_status_combine(ctx_raw->get_status(), ctx_csa_mem->get_status()),
+                     llama_memory_status_combine(ctx_hca_mem->get_status(), ctx_lid_mem->get_status())),
+                 this->sc_info_csa.empty() && this->sc_info_hca.empty() && this->sc_info_lid.empty() ?
+-                    LLAMA_MEMORY_STATUS_NO_UPDATE : LLAMA_MEMORY_STATUS_SUCCESS)) {
++                    LLAMA_MEMORY_STATUS_NO_UPDATE : LLAMA_MEMORY_STATUS_SUCCESS)),
++    kv(kv) {
+ }
+ 
+ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
+@@ -2041,13 +2225,13 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
+         std::vector<llama_ubatch> ubatches,
+         std::vector<llama_ubatch> ubatches_raw) :
+     ubatches(std::move(ubatches)),
+-    plans_csa(dsv4_build_comp_plans(this->ubatches, DSV4_CSA_RATIO, true,
++    plans_csa(dsv4_build_comp_plans(this->ubatches, kv->get_csa_state()->get_ratio(), kv->get_csa_state()->is_overlap(), true,
+                 kv->get_csa_state()->get_state_size(), kv->get_csa()->get_size(), kv->get_csa_state()->get_n_stream(),
+                 kv->get_n_rs_seq(), kv->get_rs_idx())),
+-    plans_hca(dsv4_build_comp_plans(this->ubatches, DSV4_HCA_RATIO, false,
++    plans_hca(dsv4_build_comp_plans(this->ubatches, kv->get_hca_state()->get_ratio(), kv->get_hca_state()->is_overlap(), false,
+                 kv->get_hca_state()->get_state_size(), kv->get_hca()->get_size(), kv->get_hca_state()->get_n_stream(),
+                 kv->get_n_rs_seq(), kv->get_rs_idx())),
+-    plans_lid(dsv4_build_comp_plans(this->ubatches, DSV4_CSA_RATIO, true,
++    plans_lid(dsv4_build_comp_plans(this->ubatches, kv->get_lid_state()->get_ratio(), kv->get_lid_state()->is_overlap(), true,
+                 kv->get_lid_state()->get_state_size(), kv->get_lid()->get_size(), kv->get_lid_state()->get_n_stream(),
+                 kv->get_n_rs_seq(), kv->get_rs_idx())),
+     ctx_raw(std::make_unique<llama_kv_cache_dsv4_raw_context>(
+@@ -2075,7 +2259,8 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
+     csa_state(kv->get_csa_state()),
+     hca_state(kv->get_hca_state()),
+     lid_state(kv->get_lid_state()),
+-    status(ctx_raw->get_status()) {
++    status(ctx_raw->get_status()),
++    kv(kv) {
+     kv->reset_rs_idx_for_ubatches(this->ubatches);
+ }
+ 
+@@ -2170,6 +2355,10 @@ const llama_dsv4_comp_state * llama_kv_cache_dsv4_context::get_lid_state() const
+     return lid_state;
+ }
+ 
++int32_t llama_kv_cache_dsv4_context::get_comp_read_layer(int32_t il) const {
++    return kv->get_comp_read_layer(il);
++}
++
+ const llama_kv_cache_dsv4_context::comp_plan & llama_kv_cache_dsv4_context::get_csa_plan() const {
+     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
+ 
+@@ -2211,7 +2400,7 @@ const llama_kv_cache_dsv4_context::comp_plan & llama_kv_cache_dsv4_context::get_
+     }
+ 
+     reserve_plan_csa = dsv4_build_reserve_comp_plan(
+-            ubatch, DSV4_CSA_RATIO, true,
++            ubatch, csa_state->get_ratio(), csa_state->is_overlap(),
+             csa_state->get_state_size(), get_csa()->get_n_kv(), csa_state->get_n_stream(), csa_state->get_n_rs_seq());
+ 
+     return reserve_plan_csa;
+@@ -2225,7 +2414,7 @@ const llama_kv_cache_dsv4_context::comp_plan & llama_kv_cache_dsv4_context::get_
+     }
+ 
+     reserve_plan_hca = dsv4_build_reserve_comp_plan(
+-            ubatch, DSV4_HCA_RATIO, false,
++            ubatch, hca_state->get_ratio(), hca_state->is_overlap(),
+             hca_state->get_state_size(), get_hca()->get_n_kv(), hca_state->get_n_stream(), hca_state->get_n_rs_seq());
+ 
+     return reserve_plan_hca;
+@@ -2239,7 +2428,7 @@ const llama_kv_cache_dsv4_context::comp_plan & llama_kv_cache_dsv4_context::get_
+     }
+ 
+     reserve_plan_lid = dsv4_build_reserve_comp_plan(
+-            ubatch, DSV4_CSA_RATIO, true,
++            ubatch, lid_state->get_ratio(), lid_state->is_overlap(),
+             lid_state->get_state_size(), get_lid()->get_n_kv(), lid_state->get_n_stream(), lid_state->get_n_rs_seq());
+ 
+     return reserve_plan_lid;
+diff --git a/src/llama-kv-cache-dsv4.h b/src/llama-kv-cache-dsv4.h
+index 32b0574..44bf959 100644
+--- a/src/llama-kv-cache-dsv4.h
++++ b/src/llama-kv-cache-dsv4.h
+@@ -32,6 +32,7 @@ public:
+     void apply_copies(const stream_copy_info & sc_info) const;
+ 
+     uint32_t get_ratio()      const;
++    bool     is_overlap()     const; // V4 CSA: state holds 2*ratio rows of 2x width
+     uint32_t get_state_size() const;
+     uint32_t get_n_stream()   const;
+     uint32_t get_n_rs_seq()   const;
+@@ -149,6 +150,9 @@ public:
+     llama_dsv4_comp_state * get_hca_state() const;
+     llama_dsv4_comp_state * get_lid_state() const;
+ 
++    // layer whose compressed-KV storage `il` reads, -1 = no compressed KV
++    int32_t get_comp_read_layer(int32_t il) const;
++
+     uint32_t get_n_rs_seq() const;
+     const std::vector<uint32_t> & get_rs_idx() const;
+     void reset_rs_idx_for_ubatches(const std::vector<llama_ubatch> & ubatches);
+@@ -164,6 +168,12 @@ private:
+ 
+     std::vector<uint32_t> rs_idx;
+ 
++    // [n_layer] storage layer -> layer whose rows it holds (itself, or the source of a mirror)
++    std::vector<int32_t> comp_il_src;
++
++    // [n_layer] layer -> layer whose compressed-KV storage it reads (itself, its V4.1 kv source or a mirror), -1 = none
++    std::vector<int32_t> comp_read;
++
+     std::unique_ptr<llama_kv_cache_iswa> kv_raw;
+     std::unique_ptr<llama_kv_cache>      kv_csa;
+     std::unique_ptr<llama_kv_cache>      kv_hca;
+@@ -215,6 +225,9 @@ public:
+     void set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
+     void set_input_k_rot(ggml_tensor * dst) const;
+ 
++    // token history of the raw (window) cells, for host-side n-gram hashing (deepseek41 Engram)
++    void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
++
+ private:
+     size_t i_next = 0;
+ 
+@@ -372,6 +385,8 @@ public:
+     const comp_plan & get_hca_plan(const llama_ubatch & ubatch) const;
+     const comp_plan & get_lid_plan(const llama_ubatch & ubatch) const;
+ 
++    int32_t get_comp_read_layer(int32_t il) const;
++
+ private:
+     size_t i_next = 0;
+ 
+@@ -404,4 +419,6 @@ private:
+     mutable comp_plan reserve_plan_lid;
+ 
+     const llama_memory_status status;
++
++    const llama_kv_cache_dsv4 * kv = nullptr;
+ };
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index bcdb7fa..a10e60a 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1863,7 +1863,7 @@ void llama_kv_cache::set_input_v_rot(ggml_tensor * dst) const {
+ }
+ 
+ bool llama_kv_cache::has_cell_ext() const {
+-    // M-RoPE needs the 2D position, the PLE n-gram hash needs the token id
++    // M-RoPE needs the 2D position, the PLE / Engram n-gram hashes need the token id
+     return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
+ }
+ 
+diff --git a/src/llama-model-saver.cpp b/src/llama-model-saver.cpp
+index 8c5d354..0a917a4 100644
+--- a/src/llama-model-saver.cpp
++++ b/src/llama-model-saver.cpp
+@@ -119,6 +119,7 @@ void llama_model_saver::add_kv(const enum llm_kv key, const Container & value, c
+ template void llama_model_saver::add_kv<std::vector<uint32_t>>(const enum llm_kv, const std::vector<uint32_t> &, const bool);
+ template void llama_model_saver::add_kv<std::vector<float>>(const enum llm_kv, const std::vector<float> &, const bool);
+ template void llama_model_saver::add_kv<std::vector<uint64_t>>(const enum llm_kv, const std::vector<uint64_t> &, const bool);
++template void llama_model_saver::add_kv<std::vector<int32_t>>(const enum llm_kv, const std::vector<int32_t> &, const bool);
+ 
+ void llama_model_saver::add_kv(const enum llm_kv key, const std::vector<std::string> & value) {
+     std::vector<const char *> tmp(value.size());
+@@ -332,6 +333,30 @@ void llama_model_saver::add_kv_from_model() {
+     add_kv(LLM_KV_HASH_LAYER_COUNT,                     hparams.dsv4_hash_layer_count);
+     add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,             hparams.hc_low_rank);
+ 
++    if (model->arch == LLM_ARCH_DEEPSEEK41) {
++        std::vector<uint32_t> kv_src;
++        std::vector<uint32_t> idx_src;
++        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
++            if (hparams.dsv41_kv_src[il] == (int32_t) il) {
++                kv_src.push_back(il);
++            }
++            if (hparams.dsv41_topk_src[il] == (int32_t) il) {
++                idx_src.push_back(il);
++            }
++        }
++        add_kv(LLM_KV_ATTENTION_KV_SOURCE_LAYERS,      kv_src);
++        add_kv(LLM_KV_ATTENTION_INDEXER_SOURCE_LAYERS, idx_src);
++        if (hparams.dsv41_cand_src >= 0) {
++            add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_SOURCE_LAYER, hparams.dsv41_cand_src);
++            add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS, hparams.dsv41_cand_topk_blocks);
++            add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE,   hparams.dsv41_cand_block_size);
++        }
++        if (hparams.ple_n_heads > 0) {
++            add_kv(LLM_KV_ENGRAM_PAD_TOKEN_ID, hparams.engram_pad_id);
++            add_kv(LLM_KV_ENGRAM_TOKEN_MAP,    model->engram_token_map);
++        }
++    }
++
+     // the PLE group only means anything whole: write all of it or none
+     if (hparams.ple_n_heads > 0) {
+         std::vector<uint32_t> ple_layers;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 5b1664b..3def1d0 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -207,6 +207,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+             return new llama_model_dots3note(params);
+         case LLM_ARCH_DEEPSEEK4:
+             return new llama_model_deepseek4(params);
++        case LLM_ARCH_DEEPSEEK41:
++            return new llama_model_deepseek41(params);
+         case LLM_ARCH_GLM_DSA:
+             return new llama_model_glm_dsa(params);
+         case LLM_ARCH_MISTRAL4:
+@@ -381,7 +383,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+     const llama_meta_device_get_split_state_userdata * ud = (const llama_meta_device_get_split_state_userdata *) userdata;
+     const llama_hparams & hparams = ud->model->hparams;
+     const std::string tensor_name = tensor->name;
+-    const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 ||
++    const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
+         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
+ 
+     static const std::regex pattern_q_weight        ("blk\\.\\d*\\.attn_q.weight");
+@@ -897,7 +899,8 @@ static bool llama_arch_marks_token_embd_lazy(llm_arch a) {
+ // n-gram table, tens of GiB, often a file of its own) and of gemma4. Only the rows a token uses are read, from the mapping; the
+ // table is never held in RAM. Must agree with the arch's create_tensor flags (gemma3n loads the same tensor in full)
+ static bool llama_arch_marks_tensor_lazy(llm_arch a, const char * name) {
+-    return strcmp(name, "per_layer_token_embd.weight") == 0 && (a == LLM_ARCH_QWEN4EXP || a == LLM_ARCH_GEMMA4);
++    return strcmp(name, "per_layer_token_embd.weight") == 0 && (a == LLM_ARCH_QWEN4EXP || a == LLM_ARCH_GEMMA4 ||
++                                                              a == LLM_ARCH_DEEPSEEK41);   // (its Engram table, deepseek41.cpp)
+ }
+ 
+ // AUTO lazy mode falls back to OFF when any device cannot mmap (iGPUs, #28160). The loader and
+@@ -4261,6 +4264,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             nullptr);
+                 }
+             } break;
++        case LLM_ARCH_DEEPSEEK41:
+         case LLM_ARCH_DEEPSEEK4:
+             {
+                 GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
+@@ -4827,7 +4831,7 @@ int32_t llama_model_n_head_kv(const llama_model * model) {
+ int32_t llama_model_n_swa(const llama_model * model) {
+     // dsv4 kv-cache has SWA but it cannot be used as a rollback because of
+     // other compression ratios, so we return 0 here
+-    if (model->arch == LLM_ARCH_DEEPSEEK4) {
++    if (model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41) {
+         return 0;
+     }
+     return model->hparams.n_swa;
+@@ -4913,6 +4917,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+         case LLM_ARCH_DEEPSEEK2OCR:
+         case LLM_ARCH_DEEPSEEK32:
+         case LLM_ARCH_DEEPSEEK4:
++        case LLM_ARCH_DEEPSEEK41:
+         case LLM_ARCH_MUSE_GLIMMER:
+         case LLM_ARCH_PLM:
+         case LLM_ARCH_CHATGLM:
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 736f318..7255b0d 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -586,6 +586,10 @@ struct llama_layer {
+     struct ggml_tensor * indexer_kpool_gate = nullptr;
+     struct ggml_tensor * indexer_kpool_ape  = nullptr;
+ 
++    // deepseek41
++    struct ggml_tensor * engram_kv   = nullptr;
++    struct ggml_tensor * engram_gate = nullptr; // q_weight*k_weight folded
++
+     // MSA
+     struct ggml_tensor * index_q_proj = nullptr;
+     struct ggml_tensor * index_k_proj = nullptr;
+@@ -675,6 +679,9 @@ struct llama_model {
+     // for classifier models
+     std::vector<std::string> classifier_labels;
+ 
++    // deepseek41 Engram: token id -> id of its normalized form, hashed into the n-grams
++    std::vector<int32_t> engram_token_map;
++
+     struct ggml_tensor * tok_embd   = nullptr;
+     struct ggml_tensor * type_embd  = nullptr;
+     struct ggml_tensor * pos_embd   = nullptr;
+diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
+index 5939496..8e9d9a8 100644
+--- a/src/llama-quant.cpp
++++ b/src/llama-quant.cpp
+@@ -309,6 +309,9 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
+     // do not quantize the i32 token-id -> expert-id routing table (DeepSeek-V4)
+     quantize &= name.find("ffn_gate_tid2eid.weight") == std::string::npos;
+ 
++    // Engram gate is an elementwise weight (ggml_mul), not a matmul operand
++    quantize &= name.find("engram_gate.weight") == std::string::npos;
++
+     // these are very small (e.g. 4x4)
+     quantize &= name.find("altup")  == std::string::npos;
+     quantize &= name.find("laurel") == std::string::npos;
+diff --git a/src/models/deepseek4.cpp b/src/models/deepseek4.cpp
+index ac84db8..3a02875 100644
+--- a/src/models/deepseek4.cpp
++++ b/src/models/deepseek4.cpp
+@@ -8,14 +8,6 @@
+ #include <stdexcept>
+ #include <string>
+ 
+-static float dsv4_rope_attn_factor(float freq_scale, float ext_factor) {
+-    if (ext_factor == 0.0f) {
+-        return 1.0f;
+-    }
+-
+-    return 1.0f / (1.0f + 0.1f*logf(1.0f/freq_scale));
+-}
+-
+ void llama_model_deepseek4::load_arch_hparams(llama_model_loader & ml) {
+     if (hparams.n_layer_nextn > 0) {
+         const uint32_t n_layer_main = hparams.n_layer_all - hparams.n_layer_nextn;
+@@ -358,6 +350,17 @@ ggml_tensor * llama_model_deepseek4::graph::build_hc_pre(
+         ggml_tensor ** post,
+         ggml_tensor ** comb,
+         int il) const {
++    return build_hc_pre(x, build_hc_mixes(x, hc_fn, hc_scale, hc_base, post, comb, il), il);
++}
++
++ggml_tensor * llama_model_deepseek4::graph::build_hc_mixes(
++        ggml_tensor * x,
++        ggml_tensor * hc_fn,
++        ggml_tensor * hc_scale,
++        ggml_tensor * hc_base,
++        ggml_tensor ** post,
++        ggml_tensor ** comb,
++        int il) const {
+     const int64_t hc         = hparams.dsv4_hc_mult;
+     const int64_t hc_dim     = hc*n_embd;
+     const int64_t hc_mix_dim = (2 + hc)*hc;
+@@ -404,8 +407,7 @@ ggml_tensor * llama_model_deepseek4::graph::build_hc_pre(
+     }
+     cb(*comb, "hc_comb", il);
+ 
+-    ggml_tensor * result = build_hc_pre(x, pre, il);
+-    return result;
++    return pre;
+ }
+ 
+ ggml_tensor * llama_model_deepseek4::graph::build_hc_post(
+diff --git a/src/models/deepseek41.cpp b/src/models/deepseek41.cpp
+new file mode 100644
+index 0000000..11ff098
+--- /dev/null
++++ b/src/models/deepseek41.cpp
+@@ -0,0 +1,938 @@
++#include "models.h"
++#include "llama-impl.h"
++
++#include "llama-kv-cache-dsv4.h"
++
++#include <algorithm>
++#include <cinttypes>
++#include <cmath>
++#include <cstdlib>
++#include <stdexcept>
++#include <string>
++
++// ref: deepseek-ai/DeepSeek-V4.1-Flash-1017 inference/model.py, engram.py
++// LLAMA_DSV41_SPARSE=0 disables the sparse attention path (see build_attention41)
++
++static constexpr int64_t DSV41_ENGRAM_DEAD = -1;
++
++static bool dsv41_env_on(const char * name) {
++    const char * v = getenv(name);
++    return !v || atoi(v) != 0;
++}
++
++void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
++    llama_model_deepseek4::load_arch_hparams(ml);
++
++    hparams.n_embd_out_impl = hparams.n_embd; // no hc_head
++    if (hparams.indexer_top_k == 0) {
++        throw std::runtime_error("DeepSeek-V4.1 indexer top_k must be > 0");
++    }
++
++    // each compressed layer reads the KV / top-k of the latest source layer at or before it
++    std::vector<uint32_t> kv_src;
++    std::vector<uint32_t> idx_src;
++    ml.get_arr(LLM_KV_ATTENTION_KV_SOURCE_LAYERS,      kv_src);
++    ml.get_arr(LLM_KV_ATTENTION_INDEXER_SOURCE_LAYERS, idx_src);
++
++    const uint32_t n_layer = hparams.n_layer();
++    const auto out_of_range = [&](const std::vector<uint32_t> & v) {
++        return std::any_of(v.begin(), v.end(), [&](uint32_t il) { return il >= n_layer; });
++    };
++    if (out_of_range(kv_src) || out_of_range(idx_src)) {
++        throw std::runtime_error("DeepSeek-V4.1 kv/index source layer out of range");
++    }
++    hparams.dsv41_kv_src.fill(-1);
++    hparams.dsv41_topk_src.fill(-1);
++    int32_t last_kv  = -1;
++    int32_t last_idx = -1;
++    for (uint32_t il = 0; il < n_layer; ++il) {
++        const uint32_t ratio = hparams.dsv4_compress_ratios[il];
++        const bool is_kv  = std::find(kv_src.begin(),  kv_src.end(),  il) != kv_src.end();
++        const bool is_idx = std::find(idx_src.begin(), idx_src.end(), il) != idx_src.end();
++        if ((is_kv || is_idx) && ratio == 0) {
++            throw std::runtime_error(format("DeepSeek-V4.1 source layer %u has compress ratio 0", il));
++        }
++        last_kv  = is_kv  ? (int32_t) il : last_kv;
++        last_idx = is_idx ? (int32_t) il : last_idx;
++        if (ratio == 0) {
++            continue;
++        }
++        if (ratio > 2 || last_kv < 0 || last_idx < last_kv ||
++                hparams.dsv4_compress_ratios[last_kv] != ratio || hparams.dsv4_compress_ratios[last_idx] != ratio) {
++            throw std::runtime_error(format("DeepSeek-V4.1 layer %u: ratio %u without a matching kv/index source", il, ratio));
++        }
++        hparams.dsv41_kv_src[il]   = last_kv;
++        hparams.dsv41_topk_src[il] = last_idx;
++    }
++
++    ml.get_key(LLM_KV_ATTENTION_INDEXER_CANDIDATE_SOURCE_LAYER, hparams.dsv41_cand_src, false);
++    if (hparams.dsv41_cand_src >= 0) {
++        ml.get_key(LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS, hparams.dsv41_cand_topk_blocks);
++        ml.get_key(LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE,   hparams.dsv41_cand_block_size);
++        const int32_t cs = hparams.dsv41_cand_src;
++        if ((uint32_t) cs >= n_layer || hparams.dsv41_topk_src[cs] != cs || hparams.dsv41_cand_block_size == 0 ||
++                hparams.dsv41_cand_topk_blocks == 0) {
++            throw std::runtime_error("DeepSeek-V4.1 invalid candidate selection (source must be an index source, block size and top-k blocks > 0)");
++        }
++        for (uint32_t il = cs + 1; il < n_layer; ++il) {
++            if (hparams.dsv41_topk_src[il] == (int32_t) il && hparams.dsv4_compress_ratios[il] != hparams.dsv4_compress_ratios[cs]) {
++                throw std::runtime_error("DeepSeek-V4.1 candidate consumers must share the source's compress ratio");
++            }
++        }
++    }
++
++    // Engram: the PLE n-gram hash of qwen4exp with one set of hash constants per Engram layer, stored back to back
++    std::vector<uint32_t> e_layers;
++    ml.get_arr(LLM_KV_PLE_LAYERS, e_layers, false);
++    if (!e_layers.empty()) {
++        std::vector<uint64_t> mult;
++        std::vector<uint64_t> offsets;
++        std::vector<uint64_t> primes;
++        ml.get_key(LLM_KV_PLE_NGRAM_SIZE,             hparams.ple_ngram_size);
++        ml.get_key(LLM_KV_PLE_HEADS_PER_NGRAM,        hparams.ple_heads_per_ngram);
++        ml.get_key(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, hparams.ple_head_dim);
++        ml.get_arr(LLM_KV_PLE_LAYER_MULTIPLIERS,      mult);
++        ml.get_arr(LLM_KV_PLE_HEAD_OFFSETS,           offsets);
++        ml.get_arr(LLM_KV_PLE_HEAD_VOCAB_SIZES,       primes);
++        ml.get_key(LLM_KV_ENGRAM_PAD_TOKEN_ID,        hparams.engram_pad_id);
++        ml.get_arr(LLM_KV_ENGRAM_TOKEN_MAP,           engram_token_map);
++
++        const size_t n_e    = e_layers.size();
++        const size_t n_gram = hparams.ple_ngram_size;
++        const size_t n_cols = n_gram >= 2 ? (n_gram - 1)*hparams.ple_heads_per_ngram : 0;
++        if (n_cols == 0 || hparams.ple_head_dim == 0 ||
++                mult.size() != n_e*n_gram || primes.size() != n_e*n_cols || offsets.size() != n_e*n_cols ||
++                mult.size() > LLAMA_MAX_PLE_NGRAM || primes.size() > LLAMA_MAX_PLE_HEADS ||
++                hparams.engram_pad_id >= engram_token_map.size()) {
++            throw std::runtime_error("DeepSeek-V4.1 engram metadata is inconsistent");
++        }
++        for (size_t e = 0; e < n_e; ++e) {
++            // module e belongs to the e-th Engram layer
++            if (e_layers[e] >= n_layer || (e > 0 && e_layers[e] <= e_layers[e - 1])) {
++                throw std::runtime_error(format("DeepSeek-V4.1 engram layer %u is out of range or out of order", e_layers[e]));
++            }
++            hparams.is_ple_impl.set(e_layers[e]);
++        }
++        for (size_t c = 0; c < n_e*n_cols; ++c) {
++            // a bucket count of 0 traps in the hash; row ids are int32
++            if (primes[c] < 2 || offsets[c] + primes[c] > (uint64_t) INT32_MAX) {
++                throw std::runtime_error(format("DeepSeek-V4.1 engram head %zu: bucket range out of range", c));
++            }
++            hparams.ple_head_offsets[c]     = (uint32_t) offsets[c];
++            hparams.ple_head_vocab_sizes[c] = (uint32_t) primes[c];
++        }
++        std::copy(mult.begin(), mult.end(), hparams.ple_layer_multipliers.begin());
++        hparams.ple_n_heads   = (uint32_t) n_cols;
++        hparams.ple_n_modules = (uint32_t) n_e;
++    }
++}
++
++void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
++    LLAMA_LOAD_LOCALS;
++
++    const int64_t q_lora_rank     = hparams.n_lora_q;
++    const int64_t n_ff_exp        = hparams.n_ff_exp();
++    const int64_t n_expert_shared = hparams.n_expert_shared;
++    const int64_t n_embd_head     = hparams.n_embd_head_k();
++    const int64_t o_groups        = hparams.dsv4_o_group_count;
++    const int64_t o_lora_rank     = hparams.dsv4_o_lora_rank;
++    const int64_t hc_mult         = hparams.dsv4_hc_mult;
++    const int64_t hc_dim          = hc_mult * n_embd;
++    const int64_t hc_mix_dim      = (2 + hc_mult) * hc_mult;
++    const int64_t n_idx_embd      = hparams.indexer_head_size;
++    const int64_t n_idx_head      = hparams.indexer_n_head;
++
++    tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, 0);
++    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
++    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
++
++    // all Engram tables in one lazily read tensor, like the qwen4exp n-gram table
++    if (hparams.ple_n_heads > 0) {
++        int64_t n_rows = 0;
++        for (size_t c = 0; c < (size_t) hparams.ple_n_modules*hparams.ple_n_heads; ++c) {
++            n_rows = std::max(n_rows, (int64_t) hparams.ple_head_offsets[c] + hparams.ple_head_vocab_sizes[c]);
++        }
++        const std::string name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
++        if (const auto * w = ml.get_weight(name.c_str())) {
++            if (w->tensor->ne[1] < n_rows) {
++                throw std::runtime_error(format("%s has %" PRId64 " rows, too few for the Engram heads (%" PRId64 ")",
++                                                name.c_str(), w->tensor->ne[1], n_rows));
++            }
++            n_rows = w->tensor->ne[1];
++        }
++        per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"), {(int64_t) hparams.ple_head_dim, n_rows}, TENSOR_READ_LAZY);
++    }
++
++    for (int i = 0; i < n_layer; ++i) {
++        auto & layer = layers[i];
++
++        layer.attn_norm     = create_tensor(tn(LLM_TENSOR_ATTN_NORM,     "weight", i), {n_embd}, 0);
++        layer.attn_sinks    = create_tensor(tn(LLM_TENSOR_ATTN_SINKS,    "weight", i), {n_head}, 0);
++        layer.wq_a          = create_tensor(tn(LLM_TENSOR_ATTN_Q_A,      "weight", i), {n_embd, q_lora_rank}, 0);
++        layer.attn_q_a_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_A_NORM, "weight", i), {q_lora_rank}, 0);
++        layer.wq_b          = create_tensor(tn(LLM_TENSOR_ATTN_Q_B,      "weight", i), {q_lora_rank, n_head * n_embd_head}, 0);
++        layer.wkv           = create_tensor(tn(LLM_TENSOR_ATTN_KV,       "weight", i), {n_embd, n_embd_head}, 0);
++        layer.attn_kv_norm  = create_tensor(tn(LLM_TENSOR_ATTN_KV_NORM,  "weight", i), {n_embd_head}, 0);
++        layer.wo_a          = create_tensor(tn(LLM_TENSOR_ATTN_OUT_A,    "weight", i), {n_head * n_embd_head / o_groups, o_lora_rank, o_groups}, TENSOR_ALLOW_RESHAPE);
++        layer.wo_b          = create_tensor(tn(LLM_TENSOR_ATTN_OUT_B,    "weight", i), {o_groups * o_lora_rank, n_embd}, 0);
++
++        layer.hc_attn_fn    = create_tensor(tn(LLM_TENSOR_HC_ATTN_FN,    "weight", i), {hc_dim, hc_mix_dim}, 0);
++        layer.hc_attn_base  = create_tensor(tn(LLM_TENSOR_HC_ATTN_BASE,  "weight", i), {hc_mix_dim}, 0);
++        layer.hc_attn_scale = create_tensor(tn(LLM_TENSOR_HC_ATTN_SCALE, "weight", i), {3}, 0);
++        layer.hc_ffn_fn     = create_tensor(tn(LLM_TENSOR_HC_FFN_FN,     "weight", i), {hc_dim, hc_mix_dim}, 0);
++        layer.hc_ffn_base   = create_tensor(tn(LLM_TENSOR_HC_FFN_BASE,   "weight", i), {hc_mix_dim}, 0);
++        layer.hc_ffn_scale  = create_tensor(tn(LLM_TENSOR_HC_FFN_SCALE,  "weight", i), {3}, 0);
++
++        if (hparams.dsv41_kv_src[i] == i) {
++            layer.attn_comp_wkv  = create_tensor(tn(LLM_TENSOR_ATTN_COMPRESSOR_WKV,  "weight", i), {n_embd, n_embd_head}, 0);
++            layer.attn_comp_norm = create_tensor(tn(LLM_TENSOR_ATTN_COMPRESSOR_NORM, "weight", i), {n_embd_head}, 0);
++            if (hparams.dsv4_compress_ratios[i] > 1) {
++                layer.attn_comp_wgate = create_tensor(tn(LLM_TENSOR_ATTN_COMPRESSOR_WGATE, "weight", i), {n_embd, n_embd_head}, 0);
++            }
++            layer.indexer_attn_k = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_K, "weight", i), {n_embd_head, n_idx_embd}, 0);
++            layer.indexer_k_norm = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM, "weight", i), {n_idx_embd}, 0);
++        }
++        if (hparams.dsv41_topk_src[i] == i) {
++            layer.indexer_attn_q_b = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", i), {q_lora_rank, n_idx_head * n_idx_embd}, 0);
++            layer.indexer_proj     = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ,     "weight", i), {n_embd, n_idx_head}, 0);
++        }
++
++        if (engram_index(i) >= 0) {
++            layer.engram_kv   = create_tensor(tn(LLM_TENSOR_ENGRAM_KV,   "weight", i), {(int64_t) hparams.ple_n_heads * hparams.ple_head_dim, n_embd * (hc_mult + 1)}, 0);
++            layer.engram_gate = create_tensor(tn(LLM_TENSOR_ENGRAM_GATE, "weight", i), {n_embd, hc_mult}, 0);
++        }
++
++        layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert}, 0);
++        layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert}, 0);
++        layer.ffn_exp_probs_b_vl = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B_VL, "bias", i), {n_expert}, TENSOR_NOT_REQUIRED);
++        layer.ffn_norm        = create_tensor(tn(LLM_TENSOR_FFN_NORM,        "weight", i), {n_embd}, 0);
++
++        layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd,   n_ff_exp, n_expert}, 0);
++        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd,   n_expert}, 0);
++        layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd,   n_ff_exp, n_expert}, 0);
++
++        layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_exp * n_expert_shared}, 0);
++        layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_exp * n_expert_shared, n_embd}, 0);
++        layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_exp * n_expert_shared}, 0);
++    }
++}
++
++std::unique_ptr<llm_graph_context> llama_model_deepseek41::build_arch_graph(const llm_graph_params & params) const {
++    if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
++        throw std::runtime_error("DeepSeek-V4.1 has no MTP graph: its DSpark draft is a separate DFLASH GGUF "
++                "(convert_hf_to_gguf.py --dspark), used with --spec-type draft-dspark");
++    }
++    return std::make_unique<graph>(*this, params);
++}
++
++// Engram n-gram hash (engram.py NgramHashState.forward)
++int llama_model_deepseek41::engram_index(int il) const {
++    if (hparams.ple_n_heads == 0 || !hparams.is_ple(il)) {
++        return -1;
++    }
++    int e = 0;
++    for (int j = 0; j < il; ++j) {
++        e += hparams.is_ple(j);
++    }
++    return e;
++}
++
++void llama_model_deepseek41::engram_hash(int e, const llama_ubatch & ubatch, const std::vector<llama_token> & prev, std::vector<int32_t> & out) const {
++    const int64_t n_gram = hparams.ple_ngram_size;
++    const int64_t n_prev = n_gram - 1;
++    const int64_t n_head = hparams.ple_heads_per_ngram;
++    const int64_t n_cols = hparams.ple_n_heads;
++
++    const uint64_t * mult   = hparams.ple_layer_multipliers.data() + (size_t) e*n_gram;
++    const uint32_t * primes = hparams.ple_head_vocab_sizes.data()  + (size_t) e*n_cols;
++    const int64_t    pad    = engram_token_map[hparams.engram_pad_id];
++    const uint32_t * offs   = hparams.ple_head_offsets.data()      + (size_t) e*n_cols;
++
++    const auto cid = [&](llama_token t) -> int64_t {
++        return t < 0 || t >= (llama_token) engram_token_map.size() ? DSV41_ENGRAM_DEAD : engram_token_map[t];
++    };
++
++    out.resize(ubatch.n_tokens*n_cols);
++    std::vector<uint64_t> toks(n_gram);
++    for (int64_t i = 0; i < ubatch.n_tokens; ++i) {
++        // shift 0 is the token itself; once a shift is blocked (sequence start or dead token) every longer one is too
++        const bool is_embd = !ubatch.token || (ubatch.is_mixed() && ubatch.type[i]);
++        int64_t c = is_embd ? DSV41_ENGRAM_DEAD : cid(ubatch.token[i]);
++        bool blocked = c == DSV41_ENGRAM_DEAD;
++        toks[0] = blocked ? pad : c;
++        for (int64_t s = 1; s < n_gram; ++s) {
++            c = ubatch.pos[i] - s < 0 ? DSV41_ENGRAM_DEAD : cid(prev[i*n_prev + (n_prev - s)]);
++            blocked = blocked || c == DSV41_ENGRAM_DEAD;
++            toks[s] = blocked ? pad : c;
++        }
++
++        uint64_t rolling = toks[0]*mult[0];
++        for (int64_t o = 1; o < n_gram; ++o) {
++            rolling ^= toks[o]*mult[o];
++            for (int64_t h = 0; h < n_head; ++h) {
++                const int64_t col = (o - 1)*n_head + h;
++                out[i*n_cols + col] = (int32_t) (rolling % primes[col] + offs[col]);
++            }
++        }
++    }
++}
++
++// cand_pin: +1e30 on the block with the newest compressed row of each query, so a partly filled block is always kept; the reference uses +inf, but a finite pin keeps fully masked blocks at -inf instead of NaN
++class llm_graph_input_dsv41 : public llm_graph_input_i {
++public:
++    llm_graph_input_dsv41(const llama_model_deepseek41 & model, const llama_kv_cache_dsv4_context * mctx) :
++        model(model), mctx(mctx) {}
++
++    void set_input(const llama_ubatch * ubatch) override;
++    bool can_reuse(const llm_graph_params & params) override;
++
++    std::vector<ggml_tensor *> engram_ids;
++    ggml_tensor * engram_keep = nullptr;    // 0 for embedding (image) tokens; only in mixed ubatches
++    ggml_tensor * cand_pin = nullptr;
++    bool cand_csa = false;
++
++    const llama_model_deepseek41 & model;
++    const llama_kv_cache_dsv4_context * mctx;
++
++private:
++    const llama_kv_cache_dsv4_context::comp_plan & cand_plan(const llama_ubatch & ubatch) const {
++        return cand_csa ? mctx->get_csa_plan(ubatch) : mctx->get_hca_plan(ubatch);
++    }
++};
++
++void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
++    if (!engram_ids.empty()) {
++        // a token shared by several sequences has the same history in each, so its first sequence resolves it
++        std::vector<llama_token> prev;
++        mctx->get_raw()->get_prev_tokens(*ubatch, model.hparams.ple_ngram_size - 1, prev);
++        // hash all Engram layers first so a lazily read table gets one batched readahead before the first gather
++        std::vector<std::vector<int32_t>> ids(engram_ids.size());
++        std::vector<int32_t> all;
++        for (size_t e = 0; e < engram_ids.size(); ++e) {
++            model.engram_hash((int) e, *ubatch, prev, ids[e]);
++            all.insert(all.end(), ids[e].begin(), ids[e].end());
++        }
++        if (model.can_prefetch.count(model.per_layer_tok_embd)) {
++            llama_prefetch_rows(model.per_layer_tok_embd, all.data(), all.size());
++        }
++        for (size_t e = 0; e < engram_ids.size(); ++e) {
++            if (engram_ids[e]->buffer) {
++                ggml_backend_tensor_set(engram_ids[e], ids[e].data(), 0, ids[e].size()*sizeof(int32_t));
++            }
++        }
++    }
++
++    // embedding (image) tokens are hashed DEAD and get no Engram contribution (gate 0)
++    if (engram_keep && engram_keep->buffer) {
++        std::vector<float> keep(ubatch->n_tokens);
++        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
++            const bool is_embd = !ubatch->token || (ubatch->is_mixed() && ubatch->type[i]);
++            keep[i] = is_embd ? 0.0f : 1.0f;
++        }
++        ggml_backend_tensor_set(engram_keep, keep.data(), 0, keep.size()*sizeof(float));
++    }
++
++    if (cand_pin && cand_pin->buffer) {
++        const auto & plan = cand_plan(*ubatch);
++        const int64_t n_blk = cand_pin->ne[0];
++        const int64_t bs    = model.hparams.dsv41_cand_block_size;
++        GGML_ASSERT((int64_t) plan.n_visible.size() == (int64_t) ubatch->n_tokens);
++        std::vector<float> pin(n_blk*ubatch->n_tokens, 0.0f);
++        for (int64_t i = 0; i < (int64_t) ubatch->n_tokens; ++i) {
++            const int64_t nv = plan.n_visible[i];
++            if (nv > 0) {
++                GGML_ASSERT((nv - 1)/bs < n_blk);
++                pin[i*n_blk + (nv - 1)/bs] = 1e30f;
++            }
++        }
++        ggml_backend_tensor_set(cand_pin, pin.data(), 0, pin.size()*sizeof(float));
++    }
++}
++
++bool llm_graph_input_dsv41::can_reuse(const llm_graph_params & params) {
++    mctx = static_cast<const llama_kv_cache_dsv4_context *>(params.mctx);
++
++    bool res = true;
++    for (auto * t : engram_ids) {
++        res &= t->ne[0] == (int64_t) model.hparams.ple_n_heads*params.ubatch.n_tokens;
++    }
++    res &= (engram_keep != nullptr) == (!engram_ids.empty() && params.ubatch.embd != nullptr);
++    if (engram_keep) {
++        res &= engram_keep->ne[2] == (int64_t) params.ubatch.n_tokens;
++    }
++    if (cand_pin) {
++        const auto & plan = cand_plan(params.ubatch);
++        const int64_t bs = model.hparams.dsv41_cand_block_size;
++        res &= plan.n_kv > 0 && cand_pin->ne[0] == (plan.n_kv + bs - 1)/bs;
++        res &= cand_pin->ne[1]*cand_pin->ne[3] == (int64_t) params.ubatch.n_tokens;
++    }
++    return res;
++}
++
++ggml_tensor * llama_model_deepseek41::graph::build_engram(
++        const llama_model_deepseek41 & model,
++        ggml_tensor * x,
++        ggml_tensor * rows,
++        ggml_tensor * keep,
++        int il) const {
++    const auto & layer = model.layers[il];
++    const int64_t hc = hparams.dsv4_hc_mult;
++    const int64_t nt = x->ne[2];
++
++    GGML_ASSERT(rows->ne[0] == (int64_t) (hparams.ple_head_dim*hparams.ple_n_heads) && rows->ne[1] == nt);
++
++    ggml_tensor * kv = build_lora_mm(layer.engram_kv, rows);
++    cb(kv, "engram_kv", il);
++
++    ggml_tensor * key   = ggml_cont(ctx0, ggml_view_3d(ctx0, kv, n_embd, hc, nt, ggml_row_size(kv->type, n_embd), kv->nb[1], 0));
++    ggml_tensor * value = ggml_cont(ctx0, ggml_view_3d(ctx0, kv, n_embd, 1,  nt, ggml_row_size(kv->type, n_embd), kv->nb[1],
++            ggml_row_size(kv->type, hc*n_embd)));
++
++    // quantized copy has no binary-op kernel
++    ggml_tensor * egate = ggml_is_quantized(layer.engram_gate->type) ? ggml_cast(ctx0, layer.engram_gate, GGML_TYPE_F32) : layer.engram_gate;
++    ggml_tensor * dot = ggml_mul(ctx0, ggml_mul(ctx0, ggml_rms_norm(ctx0, x, norm_rms_eps), ggml_rms_norm(ctx0, key, norm_rms_eps)), egate);
++    dot = ggml_scale(ctx0, ggml_sum_rows(ctx0, dot), 1.0f/sqrtf((float) n_embd));
++    cb(dot, "engram_dot", il);
++
++    // sigmoid(copysign(sqrt(max(|dot|, 1e-6)), dot)); sign(0) = +1 as in copysign
++    ggml_tensor * mag  = ggml_sqrt(ctx0, ggml_clamp(ctx0, ggml_abs(ctx0, dot), 1e-6f, INFINITY));
++    ggml_tensor * sign = ggml_scale_bias(ctx0, ggml_step(ctx0, ggml_neg(ctx0, dot)), -2.0f, 1.0f);
++    ggml_tensor * gate = ggml_sigmoid(ctx0, ggml_mul(ctx0, mag, sign));
++    if (keep) {
++        gate = ggml_mul(ctx0, gate, keep);
++    }
++    cb(gate, "engram_gate", il);
++
++    return ggml_add(ctx0, x, ggml_mul(ctx0, ggml_repeat_4d(ctx0, value, n_embd, hc, nt, 1), gate));
++}
++
++ggml_tensor * llama_model_deepseek41::graph::build_attention41(
++        const llama_model_deepseek41 & model,
++        llm_graph_input_dsv4 * inp_dsv4,
++        ggml_tensor * cur,
++        ggml_tensor * inp_pos,
++        ggml_tensor * cand_pin,
++        int il) {
++    const auto & layer = model.layers[il];
++    llm_graph_input_dsv4_raw * inp_attn = inp_dsv4->get_raw();
++
++    const int64_t n_embd_head      = hparams.n_embd_head_k();
++    const int64_t n_embd_head_rope = hparams.n_rot();
++    const int64_t n_embd_head_nope = n_embd_head - n_embd_head_rope;
++    const int64_t n_groups         = hparams.dsv4_o_group_count;
++    const int64_t o_lora_rank      = hparams.dsv4_o_lora_rank;
++    const int64_t n_idx_embd       = hparams.indexer_head_size;
++    const int64_t n_idx_head       = hparams.indexer_n_head;
++    const int64_t nt               = cur->ne[1];
++    const float   kq_scale         = 1.0f/sqrtf(float(n_embd_head));
++    const int64_t ratio            = hparams.dsv4_compress_ratios[il];
++
++    const bool    comp_rope     = ratio != 0;
++    const float   freq_base_l   = comp_rope ? hparams.dsv4_compress_rope_base : freq_base;
++    const float   freq_scale_l  = comp_rope ? freq_scale : 1.0f;
++    const float   ext_factor_l  = comp_rope ? ext_factor : 0.0f;
++    const float   attn_factor_l = dsv4_rope_attn_factor(freq_scale_l, ext_factor_l);
++    const float   beta_fast_l   = comp_rope ? beta_fast : 0.0f;
++    const float   beta_slow_l   = comp_rope ? beta_slow : 0.0f;
++    const int32_t n_ctx_orig_l  = comp_rope ? n_ctx_orig : 0;
++
++    const auto rope = [&](ggml_tensor * t, ggml_tensor * pos, int64_t n_nope) {
++        t = ggml_rope_ext(ctx0, t, pos, nullptr, n_embd_head_rope, rope_type, n_ctx_orig_l,
++                freq_base_l, freq_scale_l, ext_factor_l, attn_factor_l, beta_fast_l, beta_slow_l);
++        return ggml_rope_set_offset(t, n_nope);
++    };
++
++    ggml_tensor * qr = build_norm(build_lora_mm(layer.wq_a, cur), layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
++    cb(qr, "qr_norm", il);
++
++    ggml_tensor * q = ggml_reshape_3d(ctx0, build_lora_mm(layer.wq_b, qr), n_embd_head, n_head, nt);
++    q = rope(q, inp_pos, n_embd_head_nope);
++    cb(q, "q", il);
++
++    ggml_tensor * kv = build_norm(build_lora_mm(layer.wkv, cur), layer.attn_kv_norm, nullptr, LLM_NORM_RMS, il);
++    kv = rope(ggml_reshape_3d(ctx0, kv, n_embd_head, 1, nt), inp_pos, n_embd_head_nope);
++    cb(kv, "kv", il);
++
++    const auto & ci         = ratio == 2 ? inp_dsv4->get_csa()             : inp_dsv4->get_hca();
++    const auto * comp_ctx   = ratio == 2 ? inp_dsv4->mctx->get_csa()       : inp_dsv4->mctx->get_hca();
++    const auto * comp_state = ratio == 2 ? inp_dsv4->mctx->get_csa_state() : inp_dsv4->mctx->get_hca_state();
++
++    const int32_t rd = inp_dsv4->mctx->get_comp_read_layer(il);
++
++    if (ratio != 0) {
++        GGML_ASSERT(hparams.dsv41_kv_src[il] >= 0 && (int64_t) comp_state->get_ratio() == ratio);
++
++        if (hparams.dsv41_kv_src[il] == il && ci.state_pos) {
++            ggml_tensor * state_kv    = build_lora_mm(layer.attn_comp_wkv, cur);
++            ggml_tensor * state_score = ratio > 1 ? build_lora_mm(layer.attn_comp_wgate, cur) : ggml_fill(ctx0, state_kv, 0.0f);
++
++            ggml_tensor * restored_kv    = comp_state->get_kv_all(ctx0, il);
++            ggml_tensor * restored_score = comp_state->get_score_all(ctx0, il);
++            if (ci.state_restore_src_idxs && ci.state_restore_dst_idxs) {
++                restored_kv    = comp_state->cpy_kv   (ctx0, ggml_get_rows(ctx0, restored_kv,    ci.state_restore_src_idxs), ci.state_restore_dst_idxs, il);
++                restored_score = comp_state->cpy_score(ctx0, ggml_get_rows(ctx0, restored_score, ci.state_restore_src_idxs), ci.state_restore_dst_idxs, il);
++            }
++
++            if (ci.state_write_idxs) {
++                const int64_t n_blocks = ci.state_write_pos->ne[0];
++                const int64_t n_state  = comp_state->get_n_rows();
++                GGML_ASSERT(ci.state_read_idxs->ne[0] == ratio*n_blocks);
++
++                ggml_tensor * src_kv    = ggml_concat(ctx0, ggml_view_2d(ctx0, restored_kv,    restored_kv->ne[0],    n_state, restored_kv->nb[1],    0), state_kv,    1);
++                ggml_tensor * src_score = ggml_concat(ctx0, ggml_view_2d(ctx0, restored_score, restored_score->ne[0], n_state, restored_score->nb[1], 0), state_score, 1);
++
++                ggml_tensor * v = ggml_get_rows(ctx0, src_kv,    ci.state_read_idxs);
++                ggml_tensor * s = ggml_get_rows(ctx0, src_score, ci.state_read_idxs);
++                v = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, v, n_embd_head, ratio, n_blocks), 1, 0, 2, 3));
++                s = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, s, n_embd_head, ratio, n_blocks), 1, 0, 2, 3));
++
++                ggml_tensor * comp = ggml_sum_rows(ctx0, ggml_mul(ctx0, v, ggml_soft_max(ctx0, s)));
++                comp = ggml_cont(ctx0, ggml_permute(ctx0, comp, 1, 0, 2, 3));
++                comp = build_norm(comp, layer.attn_comp_norm, nullptr, LLM_NORM_RMS, il);
++                cb(comp, "comp_latent", il);
++
++                // index K from the RoPE-free latent; a latent stands for the first token of its group
++                ggml_tensor * ik = build_norm(build_lora_mm(layer.indexer_attn_k, comp), layer.indexer_k_norm, nullptr, LLM_NORM_RMS, il);
++                ik = rope(ik, ci.state_write_pos, n_idx_embd - n_embd_head_rope);
++                comp = rope(comp, ci.state_write_pos, n_embd_head_nope);
++
++                ggml_tensor * row = ggml_concat(ctx0, comp, ik, 0);
++                ggml_build_forward_expand(gf, comp_ctx->cpy_k(ctx0, row, ci.state_write_idxs, il));
++                comp_row_of[il] = row;
++            }
++
++            if (ci.state_snapshot_src_idxs && ci.state_snapshot_dst_idxs) {
++                ggml_tensor * snap_kv    = ggml_concat(ctx0, restored_kv,    state_kv,    1);
++                ggml_tensor * snap_score = ggml_concat(ctx0, restored_score, state_score, 1);
++                ggml_build_forward_expand(gf, comp_state->cpy_kv   (ctx0, ggml_get_rows(ctx0, snap_kv,    ci.state_snapshot_src_idxs), ci.state_snapshot_dst_idxs, il));
++                ggml_build_forward_expand(gf, comp_state->cpy_score(ctx0, ggml_get_rows(ctx0, snap_score, ci.state_snapshot_src_idxs), ci.state_snapshot_dst_idxs, il));
++            }
++            ggml_build_forward_expand(gf, comp_state->cpy_kv   (ctx0, ggml_get_rows(ctx0, state_kv,    ci.state_persist_src_idxs), ci.state_persist_dst_idxs, il));
++            ggml_build_forward_expand(gf, comp_state->cpy_score(ctx0, ggml_get_rows(ctx0, state_score, ci.state_persist_src_idxs), ci.state_persist_dst_idxs, il));
++        }
++
++        if (rd == il && hparams.dsv41_kv_src[il] != il && comp_row_of[hparams.dsv41_kv_src[il]]) {
++            // first consumer on this device: append the source's new rows to the local mirror
++            ggml_build_forward_expand(gf, comp_ctx->cpy_k(ctx0, comp_row_of[hparams.dsv41_kv_src[il]], ci.state_write_idxs, il));
++        }
++    }
++
++    ggml_tensor * out = nullptr;
++    if (ratio == 0 || !ci.kq_mask) {
++        // no compressed row visible yet: window only
++        out = build_raw_attention(inp_attn, q, kv, layer.attn_sinks, kq_scale, il);
++    } else {
++        const int64_t n_comp = ci.kq_mask->ne[0];
++
++        ggml_tensor * comp_all = comp_ctx->get_k(ctx0, rd);
++        GGML_ASSERT(comp_all->ne[0] == n_embd_head + n_idx_embd && n_comp <= comp_all->ne[2]);
++        const int64_t n_stream = comp_all->ne[3];
++
++        ggml_tensor * top_k = topk_of[hparams.dsv41_topk_src[il]];
++        if (hparams.dsv41_topk_src[il] == il) {
++            ggml_tensor * ik = ggml_view_4d(ctx0, comp_all, n_idx_embd, 1, n_comp, n_stream,
++                    comp_all->nb[1], comp_all->nb[2], comp_all->nb[3], ggml_row_size(comp_all->type, n_embd_head));
++            // the fused indexer reads the strided view in place, the unfused path needs it contiguous; CUDA has no same-type copy of quantized views, so dequantize them
++            const bool fused_idx = sparse && cparams.fused_lid && ci.kq_mask->type == GGML_TYPE_F16;
++            if (ggml_is_quantized(ik->type)) {
++                ik = ggml_cast(ctx0, ik, GGML_TYPE_F32);
++            } else if (!fused_idx) {
++                ik = ggml_cont(ctx0, ik);
++            }
++
++            ggml_tensor * iq = ggml_reshape_3d(ctx0, build_lora_mm(layer.indexer_attn_q_b, qr), n_idx_embd, n_idx_head, nt);
++            iq = rope(iq, inp_pos, n_idx_embd - n_embd_head_rope);
++            iq = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nt/n_stream, n_stream, iq->nb[1], iq->nb[2], iq->nb[2]*(nt/n_stream), 0);
++
++            ggml_tensor * iw = ggml_scale(ctx0, build_lora_mm(layer.indexer_proj, cur), 1.0f/sqrtf(float(n_idx_embd*n_idx_head)));
++            iw = ggml_view_4d(ctx0, iw, iw->ne[0], nt/n_stream, 1, n_stream, iw->nb[1], iw->nb[1]*(nt/n_stream), iw->nb[1]*(nt/n_stream), 0);
++
++            // chunk queries so the [n_ih, tokens, n_comp] scores stay near 2^26 elements (at most 64 chunks); the fused indexer runs as one chunk
++            const int64_t n_tok = nt/n_stream;
++            GGML_ASSERT(ci.kq_mask->ne[1] == n_tok);
++            const int64_t chunk = fused_idx ? n_tok :
++                std::max({ (n_tok + 63)/64, (INT64_C(1) << 26)/(n_idx_head*n_comp*n_stream), INT64_C(1) });
++
++            const int32_t cand_src = hparams.dsv41_cand_src;
++            const bool    pick_blk = cand_src == il && cand_pin;              // level one: pick the candidate blocks
++            const bool    use_blk  = cand_src >= 0 && cand_src < il && cand_sel; // level two: score inside them
++            const int64_t bs       = hparams.dsv41_cand_block_size;
++            const int64_t n_blk    = pick_blk || use_blk ? (n_comp + bs - 1)/bs : 0;
++            GGML_ASSERT(!pick_blk || cand_pin->ne[0] == n_blk);
++            GGML_ASSERT(!use_blk  || cand_n_comp == n_comp);
++
++            ggml_tensor * ik_p = fused_idx ? nullptr : ggml_permute(ctx0, ik, 0, 2, 1, 3);
++            std::vector<ggml_tensor *> parts_top_k;
++            std::vector<ggml_tensor *> parts_sel;
++            for (int64_t t0 = 0; t0 < n_tok; t0 += chunk) {
++                const int64_t nc = std::min(chunk, n_tok - t0);
++                const auto rows = [&](ggml_tensor * t) {
++                    return ggml_view_4d(ctx0, t, t->ne[0], nc, 1, n_stream, t->nb[1], t->nb[2], t->nb[3], t0*t->nb[1]);
++                };
++                ggml_tensor * score = nullptr;
++                if (fused_idx) {
++                    score = ggml_lightning_indexer(ctx0, iq, ik, iw, ci.kq_mask);
++                    res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
++                } else {
++                    ggml_tensor * iqc = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, n_stream, iq->nb[1], iq->nb[2], iq->nb[3], t0*iq->nb[2]);
++
++                    ggml_tensor * kq = ggml_mul_mat(ctx0, ik_p, ggml_permute(ctx0, iqc, 0, 2, 1, 3));
++                    kq = ggml_cont(ctx0, ggml_permute(ctx0, kq, 2, 1, 0, 3));
++                    score = ggml_sum_rows(ctx0, ggml_mul(ctx0, ggml_relu(ctx0, kq), rows(iw)));
++                    ggml_tensor * mask  = rows(ci.kq_mask);
++                    score = ggml_add(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, score, 2, 1, 0, 3)),
++                            mask->type == GGML_TYPE_F32 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F32));
++                }
++                cb(score, "idx_score", il);
++
++                if (pick_blk) {
++                    // best position per block, pin the newest block, keep the top blocks
++                    ggml_tensor * s2 = ggml_reshape_2d(ctx0, score, n_comp, nc*n_stream);
++                    if (n_blk*bs != n_comp) {
++                        s2 = ggml_concat(ctx0, s2, ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_blk*bs - n_comp, nc*n_stream), -INFINITY), 0);
++                    }
++                    ggml_tensor * bmax = ggml_pool_1d(ctx0, s2, GGML_OP_POOL_MAX, bs, bs, 0);
++                    bmax = ggml_add(ctx0, ggml_reshape_4d(ctx0, bmax, n_blk, nc, 1, n_stream), rows(cand_pin));
++                    cb(bmax, "cand_block_score", il);
++                    parts_sel.push_back(ggml_top_k(ctx0, bmax, std::min<int64_t>(hparams.dsv41_cand_topk_blocks, n_blk)));
++                } else if (use_blk) {
++                    // own scores, restricted to the source's candidate blocks: 0 inside them, -inf elsewhere
++                    ggml_tensor * bsel = ggml_cont(ctx0, rows(cand_sel));
++                    const int64_t k_b = bsel->ne[0];
++                    ggml_tensor * bm    = ggml_fill(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, n_blk, nc*n_stream, 1), -INFINITY);
++                    ggml_tensor * zeros = ggml_fill(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, k_b, nc*n_stream, 1), 0.0f);
++                    bm = ggml_set_rows(ctx0, bm, zeros, ggml_reshape_3d(ctx0, bsel, k_b, nc*n_stream, 1));
++                    bm = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, bm, bs, n_blk, nc*n_stream, 1), bs*n_blk, nc*n_stream);
++                    bm = ggml_reshape_4d(ctx0, ggml_cont(ctx0, ggml_view_2d(ctx0, bm, n_comp, nc*n_stream, bm->nb[1], 0)), n_comp, nc, 1, n_stream);
++                    cb(bm, "cand_mask", il);
++                    score = ggml_add(ctx0, score, bm);
++                }
++
++                parts_top_k.push_back(ggml_top_k(ctx0, score, std::min<int64_t>(n_comp, hparams.indexer_top_k)));
++            }
++
++            const auto join = [&](std::vector<ggml_tensor *> v) {
++                while (v.size() > 1) {
++                    std::vector<ggml_tensor *> w;
++                    for (size_t i = 0; i < v.size(); i += 2) {
++                        w.push_back(i + 1 < v.size() ? ggml_concat(ctx0, v[i], v[i + 1], 1) : v[i]);
++                    }
++                    v.swap(w);
++                }
++                return v[0];
++            };
++            if (pick_blk) {
++                cand_sel    = join(parts_sel);
++                cand_n_comp = n_comp;
++            }
++            top_k = ggml_cont(ctx0, join(parts_top_k));
++            cb(top_k, "idx_top_k", il);
++            topk_of[il] = top_k;
++        }
++        GGML_ASSERT(top_k && "DeepSeek-V4.1: top-k source layer produced no top-k");
++
++        // a quantized K cache stores the window Hadamard-rotated (as build_raw_attention)
++        ggml_tensor * k_rot = inp_attn->self_k_rot;
++        if (k_rot) {
++            q  = llama_mul_mat_hadamard(ctx0, q, k_rot);
++            kv = llama_mul_mat_hadamard(ctx0, kv, k_rot);
++        }
++        ggml_build_forward_expand(gf, q);
++        ggml_build_forward_expand(gf, kv);
++        ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, kv, inp_attn->get_k_idxs(), il));
++
++        ggml_tensor * raw_k    = inp_attn->mctx->get_k(ctx0, il);
++        ggml_tensor * raw_mask = inp_attn->get_kq_mask();
++
++        const int32_t topk_src = hparams.dsv41_topk_src[il];
++        const int64_t k_sel    = top_k->ne[0];
++        const int64_t n_raw    = raw_k->ne[2];
++
++        // few queries per stream: attend over [window | top-k rows of the query], one FA stream per query; same keys and mask as dense, different key order
++        const bool gather = sparse && cparams.flash_attn && raw_mask->type == GGML_TYPE_F16 && ci.kq_mask->type == GGML_TYPE_F16 &&
++                ((n_stream == 1 && nt <= 32) || nt == n_stream);
++
++        if (gather) {
++            // ggml_top_k returns the rows in no fixed order and FA sums the keys in that order: sort them so the result is deterministic
++            ggml_tensor *& sel = gather_sel_of[topk_src];
++            if (!sel) {
++                GGML_ASSERT(n_comp <= (INT64_C(1) << 24)); // row ids are exact in F32
++                ggml_tensor * ids = ggml_reshape_2d(ctx0, top_k, k_sel, nt);
++                ggml_tensor * ord = ggml_argsort(ctx0, ggml_cast(ctx0, ids, GGML_TYPE_F32), GGML_SORT_ORDER_ASC);
++                sel = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ids, 1, k_sel, nt), ord), k_sel, nt);
++                cb(sel, "comp_top_k_sorted", il);
++            }
++
++            // built once per (storage, top-k) pair
++            ggml_tensor *& comp_k = gather_k_of[{rd, topk_src}];
++            if (!comp_k) {
++                if (n_stream == 1) {
++                    ggml_tensor * src_rows = ggml_view_3d(ctx0, comp_all, n_embd_head, n_comp, 1, comp_all->nb[2], comp_all->nb[3], 0);
++                    comp_k = ggml_get_rows(ctx0, src_rows, ggml_reshape_1d(ctx0, sel, k_sel*nt));
++                } else {
++                    ggml_tensor * src_rows = ggml_view_3d(ctx0, comp_all, n_embd_head, n_comp, n_stream, comp_all->nb[2], comp_all->nb[3], 0);
++                    comp_k = ggml_get_rows(ctx0, src_rows, sel);
++                }
++                comp_k = ggml_reshape_4d(ctx0, comp_k, n_embd_head, 1, k_sel, nt); // F32 (get_rows dequantizes)
++                if (k_rot) {
++                    // quantized K cache: the window is stored rotated, the compressed rows are not
++                    comp_k = llama_mul_mat_hadamard(ctx0, comp_k, k_rot);
++                }
++                if (comp_k->type != raw_k->type) {
++                    comp_k = ggml_cast(ctx0, comp_k, raw_k->type); // exact: rows are raw_k->type values
++                }
++                cb(comp_k, "comp_k_sel", il);
++            }
++
++            if (n_stream == 1 && nt > 1) {
++                if (ggml_is_quantized(raw_k->type)) {
++                    // no REPEAT kernel for quantized types: byte-exact copies by doubling concats
++                    ggml_tensor * rep = nullptr;
++                    ggml_tensor * pw  = raw_k;
++                    for (int64_t n = nt; n > 0; n >>= 1) {
++                        if (n & 1) {
++                            rep = rep ? ggml_concat(ctx0, rep, pw, 3) : pw;
++                        }
++                        if (n > 1) {
++                            pw = ggml_concat(ctx0, pw, pw, 3);
++                        }
++                    }
++                    raw_k = rep;
++                } else {
++                    raw_k = ggml_repeat_4d(ctx0, raw_k, n_embd_head, 1, n_raw, nt);
++                }
++            }
++            ggml_tensor * k_all = ggml_concat(ctx0, raw_k, comp_k, 2);
++
++            // window mask, then the comp mask at the selected rows (-inf where top-k picked an invisible row); one per top-k source
++            ggml_tensor *& kq_mask = gather_mask_of[topk_src];
++            if (!kq_mask) {
++                ggml_tensor * sel_mask = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ci.kq_mask, 1, n_comp, nt), sel);
++                sel_mask = ggml_cast(ctx0, ggml_reshape_4d(ctx0, sel_mask, k_sel, 1, 1, nt), GGML_TYPE_F16);
++                kq_mask = ggml_concat(ctx0, ggml_reshape_4d(ctx0, raw_mask, raw_mask->ne[0], 1, 1, nt), sel_mask, 0);
++                cb(kq_mask, "comp_kq_mask_sel", il);
++            }
++
++            out = build_attn_mha(q, k_all, k_all, nullptr, kq_mask, layer.attn_sinks, nullptr, 0, kq_scale, il);
++        } else {
++            // dense attention over [window | all compressed rows], selection applied as a mask
++            ggml_tensor * comp_k = ggml_view_4d(ctx0, comp_all, n_embd_head, 1, n_comp, n_stream,
++                    comp_all->nb[1], comp_all->nb[2], comp_all->nb[3], 0);
++            if (k_rot) {
++                // compressed rows are stored unrotated: rotate in F32, then cast to the cache type
++                comp_k = comp_k->type != GGML_TYPE_F32 ? ggml_cast(ctx0, comp_k, GGML_TYPE_F32) : ggml_cont(ctx0, comp_k);
++                comp_k = llama_mul_mat_hadamard(ctx0, comp_k, k_rot);
++                if (comp_k->type != raw_k->type) {
++                    comp_k = ggml_cast(ctx0, comp_k, raw_k->type);
++                }
++            } else if (ggml_is_quantized(comp_k->type)) {
++                // quantized cache without rotation (LLAMA_ATTN_ROT_DISABLE=1): via F32 for the same reason
++                comp_k = ggml_cast(ctx0, ggml_cast(ctx0, comp_k, GGML_TYPE_F32), raw_k->type);
++            } else {
++                comp_k = comp_k->type != raw_k->type ? ggml_cast(ctx0, comp_k, raw_k->type) : ggml_cont(ctx0, comp_k);
++            }
++            cb(comp_k, "comp_k", il);
++            ggml_tensor * k_all = ggml_concat(ctx0, raw_k, comp_k, 2);
++
++            ggml_tensor * sel_mask = build_top_k_mask(ci.kq_mask, top_k, "comp_top_k_mask", il);
++            ggml_tensor * kq_mask  = ggml_concat(ctx0, raw_mask, sel_mask, 0);
++            cb(kq_mask, "comp_kq_mask", il);
++
++            // at most window + top-k visible columns per query: lets CUDA FA gather only those
++            const int64_t n_kv_max = sparse ? std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + k_sel : 0;
++            out = build_attn_mha(q, k_all, k_all, nullptr, kq_mask, layer.attn_sinks, nullptr, n_kv_max, kq_scale, il);
++        }
++        if (k_rot) {
++            out = llama_mul_mat_hadamard(ctx0, out, k_rot);
++        }
++        cb(out, "attn_comp", il);
++    }
++
++    out = ggml_reshape_3d(ctx0, out, n_embd_head, n_head, nt);
++    out = ggml_rope_ext_back(ctx0, out, inp_pos, nullptr, n_embd_head_rope, rope_type, n_ctx_orig_l,
++            freq_base_l, freq_scale_l, ext_factor_l, attn_factor_l, beta_fast_l, beta_slow_l);
++    out = ggml_rope_set_offset(out, n_embd_head_nope);
++    cb(out, "attn_derope", il);
++
++    out = ggml_permute(ctx0, ggml_reshape_3d(ctx0, out, n_head/n_groups*n_embd_head, n_groups, nt), 0, 2, 1, 3);
++    ggml_tensor * oa = ggml_mul_mat(ctx0, layer.wo_a, out);
++    cb(oa, "attn_wo_a", il);
++    oa = ggml_cont_2d(ctx0, ggml_permute(ctx0, oa, 0, 2, 1, 3), o_lora_rank*n_groups, nt);
++
++    out = build_lora_mm(layer.wo_b, oa);
++    cb(out, "attn_out", il);
++
++    return out;
++}
++
++llama_model_deepseek41::graph::graph(const llama_model & model_base, const llm_graph_params & params) :
++    llama_model_deepseek4::graph(params) {
++    const auto & model = static_cast<const llama_model_deepseek41 &>(model_base);
++
++    static const bool sparse_env = dsv41_env_on("LLAMA_DSV41_SPARSE");
++    sparse = sparse_env;
++
++    topk_of.assign(n_layer, nullptr);
++    comp_row_of.assign(n_layer, nullptr);
++
++    ggml_tensor * cur;
++
++    ggml_tensor * inp = build_inp_embd(model.tok_embd);
++    ggml_tensor * inp_pos = build_inp_pos();
++    ggml_tensor * inp_out_ids = build_inp_out_ids();
++    llm_graph_input_dsv4 * inp_dsv4 = build_inp_dsv4();
++    ggml_build_forward_expand(gf, inp_dsv4->get_raw()->self_kq_mask);
++
++    auto inp41 = std::make_unique<llm_graph_input_dsv41>(model, inp_dsv4->mctx);
++    // embedding input has no token ids: it skips Engram, like the reference's masked (image) positions
++    // the gathers go right after the token embeddings, so they share the first graph split (the table stays on the host)
++    std::vector<ggml_tensor *> engram_rows;
++    for (int il = 0; ubatch.token && hparams.ple_n_heads > 0 && il < n_layer; ++il) {
++        if (!hparams.is_ple(il)) {
++            continue;
++        }
++        ggml_tensor * ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) hparams.ple_n_heads*n_tokens);
++        ggml_set_name(ids, ("engram_ids-" + std::to_string(il)).c_str());
++        ggml_set_input(ids);
++        inp41->engram_ids.push_back(ids);
++
++        ggml_tensor * rows = ggml_get_rows(ctx0, model.per_layer_tok_embd, ids);
++        rows = ggml_reshape_2d(ctx0, rows, hparams.ple_head_dim*hparams.ple_n_heads, n_tokens);
++        cb(rows, "engram_rows", il);
++        ggml_build_forward_expand(gf, rows);
++        engram_rows.push_back(rows);
++    }
++    ggml_tensor * engram_keep = nullptr;
++    if (hparams.ple_n_heads > 0 && ubatch.token && ubatch.embd) {
++        engram_keep = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, 1, n_tokens);
++        ggml_set_input(engram_keep);
++        ggml_set_name(engram_keep, "engram_keep");
++        inp41->engram_keep = engram_keep;
++    }
++    ggml_tensor * cand_pin = nullptr;
++    if (hparams.dsv41_cand_src >= 0) {
++        inp41->cand_csa = hparams.dsv4_compress_ratios[hparams.dsv41_cand_src] == 2;
++        const auto & ci = inp41->cand_csa ? inp_dsv4->get_csa() : inp_dsv4->get_hca();
++        if (ci.kq_mask) {
++            const int64_t bs = hparams.dsv41_cand_block_size;
++            cand_pin = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, (ci.kq_mask->ne[0] + bs - 1)/bs, ci.kq_mask->ne[1], 1, ci.kq_mask->ne[3]);
++            ggml_set_input(cand_pin);
++            ggml_set_name(cand_pin, "cand_pin");
++            inp41->cand_pin = cand_pin;
++        }
++    }
++    res->add_input(std::move(inp41));
++
++    const int64_t hc = hparams.dsv4_hc_mult;
++    ggml_tensor * inpL = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, inp, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
++    cb(inpL, "hc_init", -1);
++
++    // single-pass mHC: the pre-mix used to collapse the stream lags one sublayer
++    ggml_tensor * pre_prev = nullptr;
++
++    for (int il = 0; il < n_layer; ++il) {
++        const auto & layer = model.layers[il];
++
++        const int e = model.engram_index(il);
++        if (e >= 0 && !engram_rows.empty()) {
++            inpL = build_engram(model, inpL, engram_rows[e], engram_keep, il);
++            cb(inpL, "engram_out", il);
++        }
++
++        // DSpark target features: mean over the hc copies of the layer input
++        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
++            res->t_layer_inp[il] = build_hc_mean(inpL);
++            cb(res->t_layer_inp[il], "layer_inp", il);
++            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
++        }
++
++        ggml_tensor * residual = inpL;
++        ggml_tensor * post = nullptr;
++        ggml_tensor * comb = nullptr;
++
++        ggml_tensor * attn_pre = build_hc_mixes(inpL, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, &post, &comb, il);
++
++        // the first layer's attention collapses with the identity pre-mix: copy 0
++        cur = pre_prev ? build_hc_pre(inpL, pre_prev, il) : ggml_cont(ctx0, ggml_view_2d(ctx0, inpL, n_embd, n_tokens, inpL->nb[2], 0));
++        cb(cur, "hc_attn_pre", il);
++
++        cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
++        cb(cur, "attn_norm", il);
++
++        cur = build_attention41(model, inp_dsv4, cur, inp_pos, cand_pin, il);
++
++        inpL = build_hc_post(cur, residual, post, comb, il);
++        cb(inpL, "hc_attn_post", il);
++
++        residual = inpL;
++        pre_prev = build_hc_mixes(inpL, layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, &post, &comb, il);
++
++        cur = build_hc_pre(inpL, attn_pre, il);
++        cb(cur, "hc_ffn_pre", il);
++
++        ggml_build_forward_expand(gf, residual);
++        ggml_build_forward_expand(gf, post);
++        ggml_build_forward_expand(gf, comb);
++
++        cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
++        cb(cur, "ffn_norm", il);
++
++        // F32 router accumulation: expert selection is near-tie sensitive
++        ggml_tensor * logits = build_lora_mm(layer.ffn_gate_inp, cur);
++        ggml_prec_set_acc(logits, GGML_PREC_F32);
++        cb(logits, "ffn_moe_logits", il);
++
++        // image (embedding) tokens use the vision router bias, as DeepSeek-V4
++        ggml_tensor * exp_probs_b = layer.ffn_exp_probs_b;
++        if (ubatch.embd != nullptr && layer.ffn_exp_probs_b_vl) {
++            exp_probs_b = layer.ffn_exp_probs_b_vl;
++        }
++
++        // the reference normalizes only when it routes to more than one expert
++        ggml_tensor * moe_out = build_moe_ffn(cur,
++                layer.ffn_gate_inp,
++                layer.ffn_up_exps,
++                layer.ffn_gate_exps,
++                layer.ffn_down_exps,
++                exp_probs_b,
++                n_expert, hparams.n_expert_used(),
++                LLM_FFN_SILU, hparams.expert_weights_norm && hparams.n_expert_used() > 1,
++                hparams.expert_weights_scale,
++                (llama_expert_gating_func_type) hparams.expert_gating_func,
++                il, logits);
++        cb(moe_out, "ffn_moe_out", il);
++
++        ggml_tensor * ffn_shexp = build_ffn(cur,
++                layer.ffn_up_shexp, nullptr, nullptr,
++                layer.ffn_gate_shexp, nullptr, nullptr,
++                layer.ffn_down_shexp, nullptr, nullptr,
++                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
++        cb(ffn_shexp, "ffn_shexp", il);
++
++        cur = ggml_add(ctx0, moe_out, ffn_shexp);
++        cb(cur, "ffn_out", il);
++
++        inpL = build_hc_post(cur, residual, post, comb, il);
++        inpL = build_cvec(inpL, il);
++        cb(inpL, "l_out", il);
++    }
++
++    // no hc_head: collapse with the last FFN's pre-mix
++    if (inp_out_ids) {
++        inpL     = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, inpL, n_embd*hc, n_tokens), inp_out_ids), n_embd, hc, inp_out_ids->ne[0]);
++        pre_prev = ggml_get_rows(ctx0, pre_prev, inp_out_ids);
++    }
++    cur = build_hc_pre(inpL, pre_prev, -1);
++    cb(cur, "hc_out", -1);
++
++    cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
++    cb(cur, "result_norm", -1);
++    res->t_embd = cur;
++
++    cur = ggml_mul_mat(ctx0, model.output, cur);
++    cb(cur, "result_output", -1);
++    res->t_logits = cur;
++
++    // TokenWing base: the model graph expands its own result (mainline does it in build_graph)
++    ggml_build_forward_expand(gf, cur);
++}
+diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
+index f78e293..0331a38 100644
+--- a/src/models/dflash.cpp
++++ b/src/models/dflash.cpp
+@@ -80,6 +80,7 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
+         ml.get_key(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, hparams.dsv4_hc_sinkhorn_iters);
+         ml.get_key(LLM_KV_HYPER_CONNECTION_EPSILON,             hparams.dsv4_hc_eps);
+         ml.get_arr(LLM_KV_ATTENTION_COMPRESS_RATIOS,            hparams.dsv4_compress_ratios, false);
++        ml.get_key(LLM_KV_HYPER_CONNECTION_SINGLE_PASS,         hparams.dsv4_hc_single_pass, false);
+ 
+         GGML_ASSERT(hparams.dsv4_o_group_count > 0); // avoid div by zero
+ 
+@@ -93,6 +94,11 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
+         }
+ 
+         GGML_ASSERT(hparams.n_swa > 0);
++        if (hparams.dsv4_hc_single_pass) {
++            // DeepSeek-V4.1 DSpark: block queries see the main-KV ring plus the block via the mask row of the
++            // first query, so that row's SWA window must reach window_size positions before the anchor
++            hparams.n_swa += 1;
++        }
+         hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+         hparams.set_swa_pattern(0);
+         for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+@@ -256,9 +262,12 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
+         const int64_t hc_dim          = hc_mult * n_embd;
+         const int64_t hc_mix_dim      = (2 + hc_mult) * hc_mult;
+ 
+-        hc_head_fn    = create_tensor(tn(LLM_TENSOR_HC_HEAD_FN,    "weight"), {hc_dim, hc_mult}, 0);
+-        hc_head_base  = create_tensor(tn(LLM_TENSOR_HC_HEAD_BASE,  "weight"), {hc_mult}, 0);
+-        hc_head_scale = create_tensor(tn(LLM_TENSOR_HC_HEAD_SCALE, "weight"), {1}, 0);
++        // single-pass mHC: collapse with the last FFN pre-mix, no hc_head
++        if (!hparams.dsv4_hc_single_pass) {
++            hc_head_fn    = create_tensor(tn(LLM_TENSOR_HC_HEAD_FN,    "weight"), {hc_dim, hc_mult}, 0);
++            hc_head_base  = create_tensor(tn(LLM_TENSOR_HC_HEAD_BASE,  "weight"), {hc_mult}, 0);
++            hc_head_scale = create_tensor(tn(LLM_TENSOR_HC_HEAD_SCALE, "weight"), {1}, 0);
++        }
+ 
+         for (int i = 0; i < n_layer; ++i) {
+             auto & layer = layers[i];
+@@ -1278,12 +1287,260 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llama_model & model, const llm_
+     }
+ }
+ 
++// DeepSeek-V4.1 DSpark decoder (mtp.0..2), dual-mode by batch type like graph_dsv4:
++//   * embd batch  -> writes every stage's kv_norm(wkv(main_proj(target features))) into its window ring
++//   * token batch -> [anchor, noise...] block through the stages, single-pass mHC, no per-head q norm
++llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const llm_graph_params & params) :
++    llama_model_deepseek41::graph(params) {
++    const int64_t n_embd_inp       = hparams.n_embd_inp_enc();
++    const int64_t n_embd_head      = hparams.n_embd_head_k();
++    const int64_t n_embd_head_rope = hparams.n_rot();
++    const int64_t n_embd_head_nope = n_embd_head - n_embd_head_rope;
++
++    GGML_ASSERT(hparams.dsv4_hc_single_pass);
++
++    ggml_tensor * inp_pos = build_inp_pos();
++
++    llm_graph_input_attn_k_iswa * inp_attn = build_attn_inp_k_iswa();
++
++    // ratio-0 layers: plain rope at rope_theta, no YaRN (original_seq_len 0)
++    const auto rope = [&](ggml_tensor * t) {
++        t = ggml_rope_ext(ctx0, t, inp_pos, nullptr, n_embd_head_rope, rope_type, 0,
++                freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
++        return ggml_rope_set_offset(t, n_embd_head_nope);
++    };
++
++    ASSERT_EMBD_OR_TOKEN(ubatch);
++    if (ubatch.embd) {
++        auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
++
++        inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, n_tokens);
++        ggml_set_input(inp->embd);
++
++        ggml_tensor * inp_target = inp->embd;
++        cb(inp_target, "inp_target_features", -1);
++
++        res->add_input(std::move(inp));
++
++        ggml_tensor * inp_g = build_lora_mm(model.fc, inp_target, model.fc_s);
++        inp_g = build_norm(inp_g, model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
++        cb(inp_g, "main_x", -1);
++
++        for (int il = 0; il < n_layer; ++il) {
++            const auto & layer = model.layers[il];
++
++            ggml_tensor * kv = build_lora_mm(layer.wkv, inp_g);
++            kv = build_norm(kv, layer.attn_kv_norm, nullptr, LLM_NORM_RMS, il);
++            kv = ggml_reshape_3d(ctx0, kv, n_embd_head, 1, n_tokens);
++            kv = rope(kv);
++            cb(kv, "kv_injected", il);
++
++            if (inp_attn->self_k_rot_swa) {
++                kv = llama_mul_mat_hadamard(ctx0, kv, inp_attn->self_k_rot_swa);
++            }
++            ggml_build_forward_expand(gf, inp_attn->mctx->get_swa()->cpy_k(ctx0, kv, inp_attn->get_k_idxs_swa(), il));
++        }
++
++        res->t_embd = inp_g;
++
++        ggml_build_forward_expand(gf, inp_g);
++        return;
++    }
++
++    auto * tok_embd = model.tok_embd;
++    if (tok_embd == nullptr) {
++        GGML_ASSERT(cparams.ctx_other != nullptr);
++        const auto * model_other = llama_get_model(cparams.ctx_other);
++        GGML_ASSERT(model_other->tok_embd != nullptr && "DSpark decoder requires the target model's token embeddings");
++        tok_embd = model_other->tok_embd;
++    }
++
++    auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
++
++    inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
++    ggml_set_input(inp->tokens);
++
++    ggml_tensor * inp_tokens = inp->tokens;
++
++    ggml_tensor * inpL = ggml_get_rows(ctx0, tok_embd, inp->tokens);
++    cb(inpL, "inp_noise_embd", -1);
++
++    res->add_input(std::move(inp));
++
++    const int64_t hc            = hparams.dsv4_hc_mult;
++    const int64_t n_groups      = hparams.dsv4_o_group_count;
++    const int64_t n_heads_group = n_head / n_groups;
++    const int64_t o_lora_rank   = hparams.dsv4_o_lora_rank;
++    const int64_t o_group_dim   = n_heads_group*n_embd_head;
++    const float   kq_scale      = 1.0f/sqrtf(float(n_embd_head));
++
++    GGML_ASSERT(n_embd_head == n_embd_head_v);
++    GGML_ASSERT(n_head % n_groups == 0);
++
++    inpL = ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens);
++    inpL = ggml_repeat_4d(ctx0, inpL, n_embd, hc, n_tokens, 1);
++    cb(inpL, "hc_init", -1);
++
++    // window of a block = window of its first query, see n_swa
++    {
++        ggml_tensor * m = inp_attn->self_kq_mask_swa_cnv;
++        const int64_t n_blocks = ubatch.n_seqs_unq;
++        const int64_t bd       = n_blocks > 0 ? n_tokens / n_blocks : 0;
++        if (m && bd > 1 && n_tokens % n_blocks == 0 && m->ne[2] == 1 && m->ne[1] % bd == 0 && ggml_is_contiguous(m)) {
++            ggml_tensor * m4 = ggml_reshape_4d(ctx0, m, m->ne[0], bd, m->ne[1]/bd, m->ne[3]);
++            ggml_tensor * r0 = ggml_view_4d(ctx0, m4, m4->ne[0], 1, m4->ne[2], m4->ne[3], m4->nb[1], m4->nb[2], m4->nb[3], 0);
++            m4 = ggml_repeat(ctx0, r0, m4);
++            inp_attn->self_kq_mask_swa_cnv = ggml_reshape_4d(ctx0, m4, m->ne[0], m->ne[1], 1, m->ne[3]);
++            cb(inp_attn->self_kq_mask_swa_cnv, "dspark_block_mask", -1);
++        }
++    }
++
++    ggml_tensor * pre_prev = nullptr;
++
++    for (int il = 0; il < n_layer; ++il) {
++        const auto & layer = model.layers[il];
++
++        ggml_tensor * residual = inpL;
++        ggml_tensor * post = nullptr;
++        ggml_tensor * comb = nullptr;
++
++        ggml_tensor * attn_pre = build_hc_mixes(inpL, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, &post, &comb, il);
++
++        ggml_tensor * cur;
++        if (pre_prev == nullptr) {
++            // identity pre-mix of the first stage: copy 0
++            cur = ggml_cont(ctx0, ggml_view_2d(ctx0, inpL, n_embd, n_tokens, inpL->nb[2], 0));
++        } else {
++            cur = build_hc_pre(inpL, pre_prev, il);
++        }
++        cb(cur, "hc_attn_pre", il);
++
++        cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
++        cb(cur, "attn_norm", il);
++
++        // non-causal draft context: block queries see the main-KV ring plus every block key
++        {
++            ggml_tensor * qr = build_lora_mm(layer.wq_a, cur);
++            qr = build_norm(qr, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
++            cb(qr, "qr_norm", il);
++
++            ggml_tensor * q = build_lora_mm(layer.wq_b, qr);
++            q = ggml_reshape_3d(ctx0, q, n_embd_head, n_head, n_tokens);
++            q = rope(q);
++            cb(q, "q", il);
++
++            ggml_tensor * kv = build_lora_mm(layer.wkv, cur);
++            kv = build_norm(kv, layer.attn_kv_norm, nullptr, LLM_NORM_RMS, il);
++            kv = ggml_reshape_3d(ctx0, kv, n_embd_head, 1, n_tokens);
++            kv = rope(kv);
++            cb(kv, "kv", il);
++
++            ggml_tensor * out = build_attn(inp_attn,
++                    nullptr, nullptr, nullptr,
++                    q, kv, kv,
++                    nullptr, layer.attn_sinks, nullptr,
++                    kq_scale, il);
++            cb(out, "attn_raw", il);
++
++            out = ggml_reshape_3d(ctx0, out, n_embd_head, n_head, n_tokens);
++            out = ggml_rope_ext_back(ctx0, out, inp_pos, nullptr, n_embd_head_rope, rope_type, 0,
++                    freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
++            out = ggml_rope_set_offset(out, n_embd_head_nope);
++            cb(out, "attn_derope", il);
++
++            out = ggml_reshape_3d(ctx0, out, o_group_dim, n_groups, n_tokens);
++            out = ggml_permute(ctx0, out, 0, 2, 1, 3);
++            ggml_tensor * oa = ggml_mul_mat(ctx0, layer.wo_a, out);
++            cb(oa, "attn_wo_a", il);
++            oa = ggml_permute(ctx0, oa, 0, 2, 1, 3);
++            oa = ggml_cont_2d(ctx0, oa, o_lora_rank*n_groups, n_tokens);
++
++            cur = build_lora_mm(layer.wo_b, oa);
++            cb(cur, "attn_out", il);
++        }
++
++        inpL = build_hc_post(cur, residual, post, comb, il);
++        cb(inpL, "hc_attn_post", il);
++
++        residual = inpL;
++        ggml_tensor * ffn_pre = build_hc_mixes(inpL, layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, &post, &comb, il);
++
++        cur = build_hc_pre(inpL, attn_pre, il);
++        cb(cur, "hc_ffn_pre", il);
++
++        cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
++        cb(cur, "ffn_norm", il);
++
++        ggml_tensor * moe_out = build_moe_ffn(cur,
++                layer.ffn_gate_inp,
++                layer.ffn_up_exps,
++                layer.ffn_gate_exps,
++                layer.ffn_down_exps,
++                layer.ffn_exp_probs_b,
++                n_expert, hparams.n_expert_used(),
++                LLM_FFN_SILU, hparams.expert_weights_norm,
++                hparams.expert_weights_scale,
++                (llama_expert_gating_func_type) hparams.expert_gating_func,
++                il);
++        cb(moe_out, "ffn_moe_out", il);
++
++        ggml_tensor * ffn_shexp = build_ffn(cur,
++                layer.ffn_up_shexp, nullptr, nullptr,
++                layer.ffn_gate_shexp, nullptr, nullptr,
++                layer.ffn_down_shexp, nullptr, nullptr,
++                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
++        cb(ffn_shexp, "ffn_shexp", il);
++
++        cur = ggml_add(ctx0, moe_out, ffn_shexp);
++        cb(cur, "ffn_out", il);
++
++        inpL = build_hc_post(cur, residual, post, comb, il);
++
++        ggml_tensor * l_out = ggml_reshape_2d(ctx0, inpL, n_embd*hc, n_tokens);
++        cb(l_out, "l_out", il);
++        ggml_build_forward_expand(gf, l_out);
++
++        pre_prev = ffn_pre;
++    }
++
++    // no hc_head: collapse with the last FFN's pre-mix
++    ggml_tensor * cur = build_hc_pre(inpL, pre_prev, -1);
++    cb(cur, "hc_out", -1);
++
++    // confidence head takes the un-normed collapsed state
++    res->t_embd = cur;
++
++    cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
++    cb(cur, "result_norm", -1);
++
++    auto * output   = model.output;
++    auto * output_s = model.output_s;
++    if (output == nullptr) {
++        GGML_ASSERT(cparams.ctx_other != nullptr);
++        const auto * model_other = llama_get_model(cparams.ctx_other);
++        GGML_ASSERT(model_other->output != nullptr && "DSpark decoder requires the target model's output projection");
++        output   = model_other->output;
++        output_s = model_other->output_s;
++    }
++
++    cur = build_lora_mm(output, cur, output_s);
++    cb(cur, "result_output", -1);
++    res->t_logits = cur;
++
++    if (model.dspark_markov_w1) {
++        build_dspark_markov_head(*this, model, inp_tokens);
++    }
++}
++
+ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const llm_graph_params & params) const {
+     switch (params.gtype) {
+         case LLM_GRAPH_TYPE_ENCODER:
+             return std::make_unique<graph<true>>(*this, params);
+         case LLM_GRAPH_TYPE_DEFAULT:
+         case LLM_GRAPH_TYPE_DECODER:
++            if (hparams.dsv4_hc_mult > 0 && hparams.dsv4_hc_single_pass) {
++                return std::make_unique<graph_dsv41>(*this, params);
++            }
+             if (hparams.dsv4_hc_mult > 0) {
+                 return std::make_unique<graph_dsv4>(*this, params);
+             }
+diff --git a/src/models/models.h b/src/models/models.h
+index 2243dc2..8c8351a 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -1209,6 +1209,15 @@ struct llama_model_dots3note : public llama_model_base {
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
+ 
++// YaRN attention factor that cancels ggml's rope mscale (the DeepSeek-V4 reference applies none)
++static inline float dsv4_rope_attn_factor(float freq_scale, float ext_factor) {
++    if (ext_factor == 0.0f) {
++        return 1.0f;
++    }
++
++    return 1.0f / (1.0f + 0.1f*logf(1.0f/freq_scale));
++}
++
+ struct llama_model_deepseek4 : public llama_model_base {
+     llama_model_deepseek4(const struct llama_model_params & params) : llama_model_base(params) {}
+     void load_arch_hparams(llama_model_loader & ml) override;
+@@ -1237,6 +1246,16 @@ struct llama_model_deepseek4 : public llama_model_base {
+                 ggml_tensor ** comb,
+                 int il) const;
+ 
++        // returns the pre weights and fills post / comb
++        ggml_tensor * build_hc_mixes(
++                ggml_tensor * x,
++                ggml_tensor * hc_fn,
++                ggml_tensor * hc_scale,
++                ggml_tensor * hc_base,
++                ggml_tensor ** post,
++                ggml_tensor ** comb,
++                int il) const;
++
+         ggml_tensor * build_hc_post(
+                 ggml_tensor * x,
+                 ggml_tensor * residual,
+@@ -1351,6 +1370,53 @@ struct llama_model_deepseek4 : public llama_model_base {
+ };
+ 
+ 
++struct llama_model_deepseek41 : public llama_model_deepseek4 {
++    llama_model_deepseek41(const struct llama_model_params & params) : llama_model_deepseek4(params) {}
++    void load_arch_hparams(llama_model_loader & ml) override;
++    void load_arch_tensors(llama_model_loader & ml) override;
++
++    // Engram: the hash constants are hparams.ple_* (one module per Engram layer), hashed on the host (ggml has no int64 mul/xor/mod)
++    int engram_index(int il) const;
++
++    void engram_hash(int e, const llama_ubatch & ubatch, const std::vector<llama_token> & prev, std::vector<int32_t> & out) const;
++
++    struct graph : public llama_model_deepseek4::graph {
++        graph(const llama_model & model, const llm_graph_params & params);
++        // helpers only (no graph built): base of graph_dsv41
++        explicit graph(const llm_graph_params & params) : llama_model_deepseek4::graph(params) {}
++
++        ggml_tensor * build_engram(
++                const llama_model_deepseek41 & model,
++                ggml_tensor * x,
++                ggml_tensor * rows,
++                ggml_tensor * keep,
++                int il) const;
++
++        ggml_tensor * build_attention41(
++                const llama_model_deepseek41 & model,
++                llm_graph_input_dsv4 * inp_dsv4,
++                ggml_tensor * cur,
++                ggml_tensor * inp_pos,
++                ggml_tensor * cand_pin,
++                int il);
++
++        std::vector<ggml_tensor *> topk_of; // top-k of each index source layer
++        std::vector<ggml_tensor *> comp_row_of; // [n_layer] new compressed rows of each kv source (for mirrors)
++        ggml_tensor * cand_sel    = nullptr; // candidate blocks of the candidate source layer
++        int64_t       cand_n_comp = 0;       // compressed rows the candidate source scored
++
++        // sparse path (LLAMA_DSV41_SPARSE=0 disables): fused indexer, FA bounded to window + top-k, decode gather
++        bool sparse = true;
++        // gather path, shared by layers with the same top-k: selected K rows per (storage layer, top-k source),
++        // the sorted top-k and the mask per top-k source (one input copy per split)
++        std::map<std::pair<int32_t, int32_t>, ggml_tensor *> gather_k_of;
++        std::map<int32_t, ggml_tensor *> gather_sel_of;
++        std::map<int32_t, ggml_tensor *> gather_mask_of;
++    };
++
++    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
++};
++
+ struct llama_model_deepseek2ocr : public llama_model_base {
+     llama_model_deepseek2ocr(const struct llama_model_params & params) : llama_model_base(params) {}
+     void load_arch_hparams(llama_model_loader & ml) override;
+@@ -1410,6 +1476,11 @@ struct llama_model_dflash : public llama_model_base {
+         graph_dsv4(const llama_model & model, const llm_graph_params & params);
+     };
+ 
++    // DeepSeek-V4.1 DSpark: single-pass mHC (lagged pre-mix, no hc_head), no per-head q norm
++    struct graph_dsv41 : public llama_model_deepseek41::graph {
++        graph_dsv41(const llama_model & model, const llm_graph_params & params);
++    };
++
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
+ 

@@ -535,6 +535,60 @@ and `8192` in place of `196608`.
   for about 57 to 69% of the experts), then fewer launches on the card.
 - The project's two Claude sessions share one project folder on the Mac. Commit only your own files.
 
+### 6.0b DeepSeek V4.1 Flash on TokenWing (started 2026-11-29)
+
+The owner asked on 2026-11-29 to make TokenWing run DeepSeek V4.1 Flash with a 196K context. **It runs.**
+
+```bash
+/ai/models/deepseek-tokenwing start
+```
+
+```bash
+/ai/models/deepseek-tokenwing stop
+```
+
+```bash
+/ai/models/deepseek-tokenwing status
+```
+
+It serves the uncensored Coder build on the daily port 9931 under the name `DeepSeek-V4.1-Flash-Coder` (same API key
+as `run-server`; stop `run-server`, `inkling-196k` or `qwen-tokenwing` first). OpenCode on the Mac lists it as
+`llama/DeepSeek-V4.1-Flash-Coder`. Checked through the port: a tool call comes back correctly, thinking is separated
+from the answer.
+
+| At 196K context | Speed |
+|---|---|
+| Writing, short repeated test | 13.5 tok/s |
+| Writing after a fresh 2,400-token prompt | about 10 tok/s |
+| Reading a prompt | about 50 tok/s (a 10,000-token prompt takes over 3 minutes) |
+
+**What was done** (numbers in `bench/results.md`, section of 29 Nov 09:50)
+
+1. TokenWing v0.2.0 did not know the model type `deepseek41`. Its code is mainline llama.cpp of late October with
+   the 4.1 parts missing, so we merged mainline's own two commits for the type into it (patch 0006 in
+   `patches/tokenwing/`; `deepseek41-merge-from-mainline.sh` there repeats the merge). On the server this is the
+   branch `deepseek41` of `/ai/tokenwing`; `build-dl-noomp` is built from it.
+2. The file had to be repacked for TokenWing. The usual merge tool cannot do it (it holds the 105 GiB lookup table
+   in memory), so `server/gguf_join_parts.py` joins the five model parts and the lookup table file is used as it
+   is. `server/prep-deepseek41-tokenwing.sh` is the whole recipe; the result is in
+   `/ai/models/DeepSeek-V4.1-Flash-1017-Uncensored-Coder-IQ2_XXS-tokenwing/` (72 GB + a block-sharing copy of the table).
+3. Settings that matter: prompt pieces of 512 tokens (`-ub 512`; with 2,048 the card's work buffer takes 7 GiB at
+   196K and the card pool is empty), a memory margin of 5 GiB (`--moe-stream-ram-free`; reading a long prompt needs
+   about 2 GiB more than writing, and with 2 GiB the server ran into its own memory limit), the 1660 holds the
+   experts of layers 0, 1, 2.
+4. The port was checked against mainline: same best next token on 8 of 8 test prompts, and probabilities as close
+   as mainline's own two card paths are to each other.
+
+**Not done yet, most useful first**
+
+- Reading speed. This model type cannot use TokenWing's fast prompt mode (layer-major), and its expert formats
+  (IQ1_M, IQ2_XXS, IQ2_XS) are not covered by TokenWing's fast multi-token processor kernels.
+- The model does not hand an expert prediction to the streaming code (as qwen4exp and flint do), so nothing is
+  fetched ahead and our cache warm-up (patch 4) cannot work yet. With 8 MB experts the processor's step waits for
+  system memory, so this should pay here.
+- The card's time (38 to 66 ms per token) has not been profiled for this model.
+- The 4-bit DeepSeek files (445 to 500 GB) were not tried.
+
 ### 6.1 Status at a glance (2026-11-28)
 
 | Item | State |

@@ -1083,3 +1083,42 @@ expert fits in system memory: 512 slots x 44 layers = 41 GiB), 12 threads unless
 Open: patch 5 is not verified numerically. The engine's text differs from run to run even without any change (card
 and processor round differently, and which of them computes an expert depends on timing), so the check has to compare
 next-token probabilities (`probe.py` in the session's scratch folder was started for this and interrupted).
+
+## 2026-11-29 09:50 to 10:40, DeepSeek V4.1 Flash 1017 (uncensored Coder build) in TokenWing
+
+File: `Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-GGUF`, 5 parts (72.1 GB) + the Engram lookup table
+(110.6 GB). What is inside: 40 layers, width 5120, 192 experts per layer (6 used per token), expert width 2304,
+one expert 7.7 to 9.4 MB (gate and up IQ1_M / IQ2_XXS / IQ2_XS, down IQ1_M / IQ2_XXS / IQ2_XS), experts 61.5 GiB
+in all, dense weights 5.8 GiB (Q5_K), lookup table 256 x 768,022,850 in IQ4_NL (105.5 GiB, read row by row).
+
+TokenWing v0.2.0 did not know this model type (`deepseek41`). Its code is mainline llama.cpp of about 23 to 27
+October with the 4.1 parts missing, so the port is mainline's own change for the type merged in (patch 0006,
+`patches/tokenwing/README.md`). The repack for TokenWing needed a tool of our own, because `llama-gguf-split --merge`
+holds every tensor in memory and the lookup table is 105 GiB: `server/gguf_join_parts.py` joins parts 1 to 5 through
+memory maps, the lookup table file is used as it is (a copy that shares its data blocks, renumbered "2 of 2").
+Script: `server/prep-deepseek41-tokenwing.sh`, result in `/ai/models/DeepSeek-V4.1-Flash-1017-Uncensored-Coder-IQ2_XXS-tokenwing/`
+(72.1 GB, all tensor bytes checked identical).
+
+| Engine and setup | Context | Test | Read | Write, tok/s | Card busy | Processor | Picks: memory / card / disk |
+|---|---|---|---|---|---|---|---|
+| TokenWing, no streaming (plain load, AMD card) | 8K | two chat questions | 2 | 0.8 to 1.1 | | | |
+| TokenWing streaming, basic settings, AMD card | 8K | two chat questions | 8 | 5.5 to 6.2 | 68.8 ms | 69.3 ms | 96% / 0% / 4.2% |
+| TokenWing streaming, full settings, both cards (1660: layers 0, 1, 2) | 8K | two chat questions | 13 | 8.4 to 12.3 | 50.1 ms | 27.2 ms | 39% / 60% / 1.8% |
+| same, prompt pieces of 2,048 tokens (`-ub 2048`) | 196K | two chat questions | 13 | 7.8 | 79.4 ms | 45.5 ms | 74% / 25% / 1.6% |
+| same, prompt pieces of 512 tokens (`-ub 512`) | 196K | short repeated prompt | 28 | **13.5** | 38.5 ms | 24.4 ms | 40% / 59% / 1.3% |
+| same, prompt pieces of 128 tokens | 196K | short repeated prompt | 27 | 13.5 | 45.4 ms | 23.9 ms | 42% / 58% / 0.7% |
+| same (`-ub 512`), 6 GiB memory margin | 196K | prompt of 2,400 tokens, 200 written | **52** | **9.7** | 65.7 ms | 35.0 ms | 60% / 38% / 2.2% |
+| daily port (`deepseek-tokenwing`): tool call / coding answer | 196K | through the API | 21 / 16 | 10.2 / 9.7 | | | |
+
+- At 196K the card's work buffer is sized for the prompt piece: 7.2 GiB with pieces of 2,048 tokens, 1.1 GiB with
+  512. With 2,048 only 3 experts per layer are left in the card pool (23 to 27 with 512).
+- Reading a 2,400-token prompt needs about 2 GiB more system memory than writing. With the engine's usual 2 GiB
+  margin the server hit its own memory limit and was stopped (only the server; the limit is there for that).
+  A margin of 5 to 6 GiB is enough (`--moe-stream-ram-free`).
+- Features that are off for this model type, by the engine's own word: word-start predictions and layer-major
+  prompt reading (both only for bailingmoe3, flint, qwen4exp). The model's step list also hands no expert
+  prediction to the streaming code yet (the engine counts "no-guess" reads).
+- Check of the port (`bench/probe_next_token.py`, 8 prompts, next-token log-probabilities): TokenWing twice: equal.
+  TokenWing against mainline on ROCm: same best token 8 of 8, largest difference among shared top tokens 1.37.
+  Mainline on ROCm against mainline on Vulkan: 2.22. Example, " Paris": TokenWing -0.134, mainline ROCm -0.173,
+  mainline Vulkan -0.598. So the port computes what mainline computes on the same card path.
