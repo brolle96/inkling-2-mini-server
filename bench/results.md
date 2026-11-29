@@ -1150,3 +1150,38 @@ What would add speed, by size: a faster 5-bit product for this card (up to about
 processor kernels for IQ1_M / IQ2_XXS / IQ2_XS (the processor's 24 ms), the merged selection step for this
 router, and for reading the layer-by-layer prompt mode (reading is limited by the SSD: every piece of 512 tokens
 needs nearly all experts of every layer, and about 30% of them are not in memory).
+
+### DeepSeek V4.1 Flash in TokenWing: reading speed (2026-11-29 11:05 to 11:35)
+
+196K context, pieces of 512 tokens, both cards, a prompt of 1,961 tokens (`bench.py --funcs 40`).
+
+| Step | Read, tok/s | Time for the prompt |
+|---|---|---|
+| As ported (the card takes only full pieces of 512 tokens) | 52.7 | 37.2 s |
+| The card takes pieces of 32 tokens and more (`--moe-stream-gpu-waves 32`) | 81.9 | 23.9 s |
+| + IQ1_M in the card's batched kernel (our patch 7) | 101 to 109 | 18.0 to 19.4 s |
+| + experts copied to the card ahead of use (`--moe-stream-copy-ahead 1`) | 118 | 16.6 s |
+| + the same with one copy set (`--moe-stream-copy-ahead 2`) | **119 to 125** | 15.7 to 16.5 s |
+
+How the first number came apart (it was not the SSD: disk waits were 1.5 s of the 37 s):
+
+- The engine runs a prompt's experts on the AMD card ("GPU waves", experts copied from system memory into a part
+  of the card pool), but by default only for pieces of 512 tokens. The last, shorter piece (425 tokens here) went
+  to the processor, whose kernels for 1-bit and 2-bit weights are slow for many tokens: about 23 s for that piece.
+- Card profile of the full pieces: the IQ1_M expert steps took 8.7 ms each, the 2-bit ones 2.0 to 2.5 ms. The
+  card's batched kernel (MMQ) had IQ2_XXS and IQ2_XS but not IQ1_M, which holds half of this file's expert tensors,
+  so each IQ1_M expert was unpacked and multiplied separately (about 36,000 times per piece). With patch 7: 2.3 ms.
+- Per piece of 512 tokens before the last two steps (host profile): the card about 3.3 s, copying experts to the
+  card 1.4 s (29 GB per piece), the rest 0.8 s.
+- Pieces of 768 and 1,024 tokens crash the engine in its prompt path (SIGSEGV, SIGABRT), so 512 stays.
+
+Checks: `test-backend-ops` (MUL_MAT and MUL_MAT_ID) on ROCm0 and CUDA0: all 53 IQ1_M cases OK, none failed.
+`bench/probe_long_prompt.py` (prompts of 526 to 708 tokens, next-token log-probabilities): new path against the old
+processor path: same best token 3 of 3, best token's value differs by at most 0.046; the new path against itself
+0.055 (the engine is not exactly repeatable). The answers are right (which function multiplies by 7, who owns item 7).
+
+Card time for a prompt now (6.3 s for the 1,961 tokens): expert steps 2.8 s, attention 0.95 s, 5-bit dense
+products 1.06 s. What is left for reading: the layer-by-layer prompt mode (each expert copied once per prompt, not
+once per piece), not available for this model type.
+
+Daily script: `--moe-stream-gpu-waves 32 --moe-stream-copy-ahead 2` added.

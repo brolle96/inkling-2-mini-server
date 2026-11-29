@@ -560,7 +560,7 @@ from the answer.
 |---|---|
 | Writing, short repeated test | 14.2 tok/s |
 | Writing after a fresh 2,400-token prompt | about 10 tok/s |
-| Reading a prompt | about 50 tok/s (a 10,000-token prompt takes over 3 minutes) |
+| Reading a prompt | about 120 tok/s (a 10,000-token prompt takes about 1.5 minutes); it was 53 before the work of 29 Nov 11:00 |
 
 **What was done** (numbers in `bench/results.md`, section of 29 Nov 09:50)
 
@@ -581,10 +581,12 @@ from the answer.
 
 **Not done yet, most useful first**
 
-- Reading speed. It is limited by the SSD: every piece of 512 prompt tokens needs nearly all experts of every
-  layer, and about 30% of them are not in memory. TokenWing's layer-by-layer prompt mode (layer-major) reads each
-  expert once per prompt instead of once per piece, but it exists only for three model types; adding it for this
-  one is the big job. Its expert formats are also not covered by TokenWing's fast multi-token processor kernels.
+- Reading speed, done 29 Nov 11:35: 53 to about 120 tok/s. Three things (table in `bench/results.md`): the card now
+  takes prompt pieces of 32 tokens and more (the last, shorter piece used to go to the processor and took most of
+  the time), the card's batched kernel learned the 1-bit format IQ1_M (our patch 7, checked with `test-backend-ops`
+  on both cards), and experts are copied to the card ahead of use. It was not the SSD, as first guessed.
+  Left for reading: the layer-by-layer prompt mode (layer-major), which this model type does not have; pieces
+  larger than 512 tokens crash the engine's prompt path.
 - Done 29 Nov 11:00: the model now hands the engine a prediction of the next layer's experts (13.5 to 14.2 tok/s,
   disk waits halved). The cache warm-up (patch 4) does **not** help this model: its processor step is limited by
   the arithmetic of the 1-bit and 2-bit formats, not by memory.

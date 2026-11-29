@@ -3,8 +3,9 @@
 # 192 experts per layer), on the TokenWing engine with our DeepSeek 4.1 port (branch deepseek41 of /ai/tokenwing):
 # both cards in one program (the AMD card through ROCm does the fixed work and holds the most-used experts, the
 # NVIDIA card holds all experts of three layers), the other experts in system memory and on the SSD.
-# Measured on 2026-11-29 at 196K context: writes 13.5 tok/s on a short repeated test and about 10 tok/s after a
-# fresh prompt, reads a prompt at about 50 tok/s.
+# Measured on 2026-11-29 at 196K context: writes 14 tok/s on a short repeated test and about 10 tok/s after a
+# fresh prompt, reads a prompt at about 120 tok/s (the card takes prompt pieces of 32 tokens and more, experts are
+# copied to the card ahead of use, and our 1-bit kernel for the card: patch 7).
 #
 #   deepseek-tokenwing start     start it (takes about 30 seconds)
 #   deepseek-tokenwing stop      stop it
@@ -80,7 +81,7 @@ start)
         --moe-stream model --moe-stream-ram-free "$RAM_FREE" \
         --moe-stream-gpu-layers-device "CUDA0=$NV_LAYERS" \
         --moe-stream-overlap 1 --moe-stream-pred-shared 1 --moe-stream-chunk-prefetch 512 \
-        --moe-stream-gpu-waves 512 --moe-stream-io-wake chunk --moe-stream-promote 1 --moe-stream-guess-cap 2 \
+        --moe-stream-gpu-waves 32 --moe-stream-copy-ahead 2 --moe-stream-io-wake chunk --moe-stream-promote 1 --moe-stream-guess-cap 2 \
         --moe-stream-policy decay --moe-stream-prompt-end recency --moe-stream-cpu-skip-zero 1 \
         --moe-stream-fused-route 1 --moe-stream-cpu-fuse 1 --moe-stream-gpu-share-q8 1 \
         --moe-stream-cpu-dispatch 1 --moe-stream-plan 1 --moe-stream-drop-stale 1 --moe-stream-needed-early 1 \
