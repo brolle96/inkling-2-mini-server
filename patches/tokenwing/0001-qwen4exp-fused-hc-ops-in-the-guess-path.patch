@@ -12,7 +12,7 @@ index e69f4ce..2243dc2 100644
          ggml_tensor * build_layer_attn(
                llm_graph_input_attn_kv * inp_attn,
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index a721e12..05fa6fb 100644
+index a721e12..48c1d06 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -406,12 +406,14 @@ llama_model_qwen4exp::graph::build_hc_mix(
@@ -64,7 +64,7 @@ index a721e12..05fa6fb 100644
 +            // MOE_STREAM_SHEXP_FIRST_ONLY=1: the shared expert is still built first (so the GPU computes it while the CPU
 +            // computes the routed experts), but no guess input is made from it: the guess reads this layer's own router
 +            // input, without the extra hyper-connection combine and mix on the GPU
-+            if (!shexp_first_only) {
++            if (!shexp_first_only && !(mstream && mstream->guess_cheap() && n_tokens == 1)) {   // (the cheap guess reads no guess input)
 +                hc_guess_fused = guess_hc_fused;
 +                base  = shexp ? build_hc_combine(res_hc, shexp, ffn_mix.inject, -1) : res_hc;
 +                hc_guess_fused = false;

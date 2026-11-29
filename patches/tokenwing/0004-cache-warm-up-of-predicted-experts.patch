@@ -21,7 +21,7 @@ index 8388dcc..979f5d4 100644
      GGML_BACKEND_API void ggml_backend_cpu_set_abort_callback(ggml_backend_t backend_cpu, ggml_abort_callback abort_callback, void * abort_callback_data);
  
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 70898f2..fd1dffd 100644
+index 70898f2..ca988ee 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -1707,6 +1707,173 @@ int ggml_cpu_get_q8_tiled(void) {
@@ -198,7 +198,59 @@ index 70898f2..fd1dffd 100644
  // ik's expert split for one-token mul_mat_id (ggml_cpu_set_moe_dispatch, see ggml-cpu.h)
  static _Atomic int     g_ggml_cpu_moe_dispatch = 0;
  static int             g_ggml_cpu_handoff = 0;   // GGML_PROFILE_HANDOFF, set once in ggml_cpu_init
-@@ -4324,6 +4491,31 @@ static void ggml_compute_forward_mul_mat_id_one_token(const struct ggml_compute_
+@@ -4137,8 +4304,35 @@ struct ggml_moe_fuse {
+     bool  clamped;
+     float cg_min, cg_max, cu_min, cu_max;
+     int   n_nodes;                     // nodes covered, from node_n
++    const struct ggml_tensor * down;   // the pool of the down matmul that reads this step's output (MOE_STREAM_DOWN_PREFETCH), or NULL
+ };
+ 
++// MOE_STREAM_DOWN_PREFETCH=1: the gate + up step prefetches the down weights of its experts, a row's share per row it computes
++static int ggml_moe_down_pf(void) {
++    static int on = -1;
++    if (on < 0) {
++        const char * e = getenv("MOE_STREAM_DOWN_PREFETCH");
++        on = e ? atoi(e) : 0;
++    }
++    return on;
++}
++
++// the down matmul of a fused gate + up step: the next mul_mat_id that reads the step's output with the same ids
++static const struct ggml_tensor * ggml_moe_find_down(const struct ggml_cgraph * cgraph, int node_n, const struct ggml_moe_fuse * f) {
++    if (!ggml_moe_down_pf()) {
++        return NULL;
++    }
++    const struct ggml_tensor * ids = f->gate->src[2];
++    for (int i = node_n + f->n_nodes; i < cgraph->n_nodes && i < node_n + f->n_nodes + 16; i++) {
++        const struct ggml_tensor * t = cgraph->nodes[i];
++        if (t->op == GGML_OP_MUL_MAT_ID && t->src[1] == f->dst && t->src[2] == ids && t->src[0] && !t->src[0]->extra &&
++            t->src[0]->data && t->src[0]->ne[2] == f->gate->src[0]->ne[2]) {
++            return t->src[0];
++        }
++    }
++    return NULL;
++}
++
+ // the two mul_mat_id must share input and ids, plain layouts, one token, rows in multiples of 16, and the step's own
+ // limits must hold for this thread count (else the normal ops run: the step never aborts on a graph it accepted)
+ static bool ggml_cpu_moe_pair_ok(const struct ggml_tensor * n0, const struct ggml_tensor * n1, int nth) {
+@@ -4172,6 +4366,7 @@ static GGML_HO_INLINE bool ggml_cpu_moe_up_gate_match(const struct ggml_cgraph *
+     if (!params->threadpool->moe_fuse) {
+         return false;
+     }
++    f->down = NULL;   // set by the first pattern only
+     const int nth = params->nth;
+     struct ggml_tensor ** nd = cgraph->nodes + node_n;
+     const int left = cgraph->n_nodes - node_n;
+@@ -4185,6 +4380,7 @@ static GGML_HO_INLINE bool ggml_cpu_moe_up_gate_match(const struct ggml_cgraph *
+         ggml_cpu_moe_pair_ok(nd[2]->src[0], nd[2]->src[1], nth) && nd[2]->type == GGML_TYPE_F32 && ggml_is_contiguous_1(nd[2])) {
+         f->dst = nd[2]; f->gate = nd[2]->src[0]; f->up = nd[2]->src[1];
+         f->clamped = false; f->n_nodes = 3;
++        f->down = ggml_moe_find_down(cgraph, node_n, f);
+         return true;
+     }
+ 
+@@ -4324,6 +4520,31 @@ static void ggml_compute_forward_mul_mat_id_one_token(const struct ggml_compute_
      }
      ggml_barrier(params->threadpool);
  
@@ -230,7 +282,7 @@ index 70898f2..fd1dffd 100644
      const int x4    = params->threadpool->mxfp4_x4;
      const int x4_pf = params->threadpool->mxfp4_x4_pf;
  #ifdef GGML_CPU_HAVE_MXFP4_X4
-@@ -4366,6 +4558,15 @@ static void ggml_compute_forward_mul_mat_id_one_token(const struct ggml_compute_
+@@ -4366,6 +4587,15 @@ static void ggml_compute_forward_mul_mat_id_one_token(const struct ggml_compute_
          }
      }
  
@@ -246,7 +298,7 @@ index 70898f2..fd1dffd 100644
      if (g_m11_cur.pending && ggml_m11_flag()) {   // this thread's end of the down op
          const int64_t te = ggml_time_us();
          ggml_m11_max(&g_m11_cur.d_end_max, te);
-@@ -4479,6 +4680,32 @@ static void ggml_compute_forward_moe_up_gate_fused(
+@@ -4479,6 +4709,32 @@ static void ggml_compute_forward_moe_up_gate_fused(
      }
      ggml_barrier(params->threadpool);
  
@@ -279,7 +331,32 @@ index 70898f2..fd1dffd 100644
      float tg[4096];   // gate and up rows of one chunk
      float tu[4096];
      GGML_ASSERT(dr <= 4096);
-@@ -4548,6 +4775,12 @@ static void ggml_compute_forward_moe_up_gate_fused(
+@@ -4518,6 +4774,9 @@ static void ggml_compute_forward_moe_up_gate_fused(
+         }
+         const char * pg = (const char *) ag->data + (size_t) a*nb02;
+         const char * pu = (const char *) au->data + (size_t) a*nb02;
++        // the same expert's down weights, a row's share of them per gate / up row (the down step reads them next)
++        const char * pd    = f->down ? (const char *) f->down->data + (size_t) a*f->down->nb[2] : NULL;
++        const size_t pd_sz = f->down ? f->down->nb[2] : 0;
+         int64_t r = r0;
+ #ifdef GGML_CPU_HAVE_MXFP4_X4
+         if (x4fn) {
+@@ -4531,6 +4790,14 @@ static void ggml_compute_forward_moe_up_gate_fused(
+         GGML_UNUSED(x4_pf);
+ #endif
+         for (; r < r1; r++) {
++#if defined(__SSE__)
++            if (pd && r % ggml_moe_down_pf() == 0) {   // MOE_STREAM_DOWN_PREFETCH=N: the share of every Nth row (1 = all of it)
++                const size_t b1 = (size_t) (r + 1)*pd_sz/(size_t) nr0;
++                for (size_t b = ((size_t) r*pd_sz/(size_t) nr0) & ~(size_t) 63; b < b1; b += 64) {
++                    _mm_prefetch(pd + b, _MM_HINT_T1);
++                }
++            }
++#endif
+             vec_dot((int) ne00, tg + (r - r0), 0, pg + r*nb01, 0, qb, 0, 1);
+             vec_dot((int) ne00, tu + (r - r0), 0, pu + r*nb01, 0, qb, 0, 1);
+         }
+@@ -4548,6 +4815,12 @@ static void ggml_compute_forward_moe_up_gate_fused(
          }
      }
  
@@ -292,7 +369,7 @@ index 70898f2..fd1dffd 100644
      if (ggml_m11_flag()) {   // this thread's end of the fused op
          const int64_t te = ggml_time_us();
          ggml_m11_max(&g_m11_cur.f_end_max, te);
-@@ -5007,6 +5240,49 @@ static inline void ggml_graph_compute_thread_sync(struct ggml_compute_state * st
+@@ -5007,6 +5280,49 @@ static inline void ggml_graph_compute_thread_sync(struct ggml_compute_state * st
      UNUSED(state);
  }
  
@@ -342,7 +419,7 @@ index 70898f2..fd1dffd 100644
  static inline bool ggml_graph_compute_poll_for_work(struct ggml_compute_state * state) {
      struct ggml_threadpool * threadpool = state->threadpool;
  
-@@ -5015,7 +5291,10 @@ static inline bool ggml_graph_compute_poll_for_work(struct ggml_compute_state *
+@@ -5015,7 +5331,10 @@ static inline bool ggml_graph_compute_poll_for_work(struct ggml_compute_state *
      const uint64_t n_rounds = 1024UL * 128 * threadpool->poll;
  
      for (uint64_t i=0; !ggml_graph_compute_thread_ready(state) && i < n_rounds; i++) {
@@ -354,7 +431,7 @@ index 70898f2..fd1dffd 100644
          ggml_thread_cpu_relax();
      }
  
-@@ -5244,6 +5523,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
+@@ -5244,6 +5563,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
          ho_t_enter = ggml_time_us();   // after the stamps' preparation, so the fork is the threads' start only
      }
  
@@ -363,7 +440,7 @@ index 70898f2..fd1dffd 100644
  #ifdef GGML_USE_OPENMP
      if (n_threads > 1) {
          #pragma omp parallel num_threads(n_threads)
-@@ -5281,6 +5562,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
+@@ -5281,6 +5602,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
      ggml_graph_compute_thread(&threadpool->workers[0]);
  #endif
  

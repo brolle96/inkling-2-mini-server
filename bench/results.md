@@ -1016,3 +1016,70 @@ layers 5, 6, 7), short repeated prompt, 12 threads.
   time is the card's time (27.5 of 30.8 ms). The warm-up pays where the processor sets the pace: the UD-Q4_K_XL
   file (processor 14 ms per token, card hits 65%), and any file after a long prompt, when the cards serve fewer picks.
 - The build without OpenMP is slightly better by itself (processor 6.0 against 7.0 ms).
+
+## 2026-11-29 08:45 to 09:45, uncensored Qwen3.8-Flash-Next (AD-3.86bpw-IQ4_XS) in TokenWing
+
+File: `AtomicChat` uncensored build, 80 GB in 3 parts, repacked into
+`/ai/models/Qwen3.8-Flash-Next-Uncensored-IQ4_XS-tokenwing/` (file 1 = everything but the lookup table, 53.3 GB,
+all tensor bytes checked identical; file 2 = the lookup table, Q4_1, 32 GB). Script: `/ai/models/prep-uncensored-tokenwing.sh`.
+What is inside (`bench/tensor_types.py`): down IQ4_NL (4.5 bits), gate and up IQ2_XS (2.3 bits) in layers 4 to 39 and
+IQ3_XXS in the other 12, dense Q8_0. One expert is 1.8 to 2.1 MB (3.1 MB in UD-Q4_K_XL). So its experts are closer
+to the 3-bit Unsloth file than to a 4-bit one.
+
+All runs: both cards, `build-dl-noomp`, the 1660 holds the experts of layers 4 to 7 (four fit; with them every other
+expert fits in system memory: 512 slots x 44 layers = 41 GiB), 12 threads unless said.
+
+| Setup | Context | Test | Write, tok/s | Card busy | Processor | Picks: memory / card |
+|---|---|---|---|---|---|---|
+| As the old 4-bit setup (1660: layers 5, 6, 7) | 8K | short repeated | 28.1 | 29.3 ms | 6.5 ms | 23% / 77% |
+| 1660: layers 4 to 7 | 8K | short repeated | 28.7 to 29.0 | 29.1 ms | 6.0 ms | 25% / 75% |
+| 1660: auto (takes whole layers 45 to 47) | 8K | short repeated | 27.0 | | | |
+| 1660: layers 4 to 7 | 196K | short repeated | 28.2 | 28.9 ms | 8.5 ms | 36% / 64% |
+| 1660: layers 4 to 7 | 196K | chat tasks (`bench_chat.py`) | 27.0 | 28.8 ms | 8.7 ms | 33% / 67% |
+| + cache warm-up (`MOE_STREAM_WARM=1`) | 196K | chat tasks | **27.5** | 28.9 ms | 6.3 ms | 32% / 68% |
+| Prediction switched off (`--moe-stream-prefetch 0`) | 8K | short repeated | 29.7 | 25.8 ms | 6.4 ms | |
+| Cheap prediction (`MOE_STREAM_GUESS_CHEAP=1`, patch 5) | 8K | short repeated | 29.5 to 29.8 | 26.3 ms | 6.2 ms | |
+| No prediction, overlap kept (`MOE_STREAM_GUESS_CHEAP=2`), 14 threads | 8K | short repeated | **30.2** | 25.9 ms | 5.8 ms | 25% / 75% |
+| Cheap prediction, 14 threads | 196K | short repeated / chat tasks | 27.4 / 26.6 | 26.1 ms | 8.5 ms | 37% / 63% |
+| Real prediction + warm-up | 8K | short repeated | 29.0 | 29.1 ms | 5.0 ms | |
+| Look-ahead 2 with the combined prediction (the profile's default) | 8K | short repeated | 27.0 | 32.0 ms | | |
+
+- With this file the token's time is mostly the card's (about 29 of 33 ms), at any context: 196K costs almost nothing
+  (28.2 against 28.7), and fresh prompts cost little (27.0). The old 4-bit file dropped to 17 to 20 there.
+- Every expert is in system memory, so the prediction of the next layer's experts has nothing to fetch. It costs the
+  card 3 ms per token. Without it the card needs 26 ms, but the gain is only 1 ms per token, because then the
+  processor's expert step (6 ms per token) is the slower side of each layer. At 196K the processor computes more
+  picks (37%), is the slower side anyway, and the real prediction with the warm-up is better.
+- Threads 8 / 10 / 12 / 14 with the cheap prediction: 29.2 / 29.7 / 29.5 / 29.9. Three work pieces per thread: 29.1.
+- Processor step per layer on this file (`MOE_STREAM_TEST_TOUCH`): gate + up 101 µs (80 µs with the weights in
+  cache: the 2-bit decode is arithmetic), down 78 µs (35 µs with the weights in cache: it waits for memory).
+  Prefetching the down weights during the gate + up step: 157 + 32, 133 + 47, 124 + 58 µs for every, every 2nd,
+  every 3rd row. The sum stays at 180 µs: both steps share one memory bus. Dropped.
+- A call with several tokens (`llama-moe-decode-batch`, AMD card alone): 1 token 34.5 ms, 2: 74.1, 3: 110.5,
+  4: 145.6 ms. About 36 ms per token whatever the count, so guessed tokens cost as much as written ones and a draft
+  head cannot pay in this engine as it is.
+- The 1.6 ms per token outside the engine's own count: 1.2 ms is the card finishing the output layer (a 644 MB
+  table over the whole vocabulary), 0.4 ms the server. Sampler settings make no difference. Step-list reuse works
+  (506 of 513 tokens; switching it off costs 2.5 tok/s).
+
+### What one launch costs on this card (ROCm 7.2.1, stand-alone test programs in `/ai/tokenwing-tests/`)
+
+| Way of launching a small kernel | µs per launch until the card is done |
+|---|---|
+| Plain, one queue | 3.1 |
+| Recorded once and replayed (HIP graph) | 2.4 |
+| "Any order" flag (no wait for the kernel before it; only for independent kernels) | 2.0 |
+| Two / three / four queues at once | 1.8 / 1.2 / 1.65 |
+| A hand-over to a second queue and back (2 events, 2 waits) | about 15 per round trip |
+
+- TokenWing already replays recorded lists on ROCm (97.5% of the launches in a reply), so its about 2,740 launches
+  per token cost at least 6.7 ms. No runtime setting lowers the 2.4 µs (graph batch size, segment scheduling,
+  kernel-argument settings, flush scope: all the same or worse).
+- More queues help only for long independent pieces, because the hand-over costs as much as five launches. A layer
+  has no such pieces. The "any order" flag cannot be used inside a recorded list (web research, 2026-11-29: the
+  runtime sets the wait bit on every recorded packet).
+- So on the card the only lever left is fewer launches or less work, which is what patch 5 does.
+
+Open: patch 5 is not verified numerically. The engine's text differs from run to run even without any change (card
+and processor round differently, and which of them computes an expert depends on timing), so the check has to compare
+next-token probabilities (`probe.py` in the session's scratch folder was started for this and interrupted).
