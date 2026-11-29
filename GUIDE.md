@@ -676,6 +676,15 @@ Details and the list of what would speed it up: `bench/results.md`, section 6 of
   Not built yet, largest first: each layer's shared expert computed on the 1660 while the processor works (about
   8 ms per token); a faster 5-bit product for this card; the 1660's memory as a second pool of hot experts
   instead of three whole layers; fewer and merged small steps. My estimate with all of them: 16 to 18 tok/s.
+- Writing, evening of 29 Nov (details in `bench/results.md`, section of 18:15): 18.2 tok/s on a first reply,
+  18.9 on later ones (600-token rewrite). Settings do not move it (threads, clocks, warps, idle states, prompt
+  piece size, non-waiting copies; a merge of the small card steps was built and gave nothing). Patch 13 moved one
+  group of card steps into the card's idle time. The engine's timeline (`GGML_TRACE=file`) shows per layer: card
+  0.5 ms up to the expert choice, then the processor's experts 0.57 to 0.7 ms while the card needs 0.26 ms for
+  its share. The processor's expert step is the long pole. Next, in our own code: the 1660 as a second pool of
+  hot experts for every layer, a zero-copy hand-over (card kernels can read the processor's page-locked memory
+  directly, `bench/handoff_bench.cpp`), our own 5-bit dense kernel.
+- Full-performance mode now pins every clock of the AMD card (fabric, SoC and memory clocks were floating).
 - The 4-bit DeepSeek files (445 to 500 GB) were not tried.
 
 ### 6.1 Status at a glance (2026-11-28)

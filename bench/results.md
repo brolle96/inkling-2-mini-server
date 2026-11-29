@@ -1519,3 +1519,43 @@ loop controller's 32-bit matrices (2%), the 1660's single-token kernels (3%).
 
 Daily script: `/ai/models/inkling-196k` now starts the tuned build (`BIN` overrides it; `build-cuda-vulkan` is
 the build before these patches). Through the daily port: 810 to 818 read, 64 write.
+
+## 2026-11-29 18:15 to 20:15, DeepSeek V4.1 Flash Coder, writing: what the time is really made of
+
+Goal 20 tok/s writing at 196K. Test: rewrite a 2,023-token file with one rename, 600 tokens written
+(`edit_probe.py`), three runs per server start (the first run is slower: the card's pool is still adapting).
+Start of the evening: 17.4 to 18.0 tok/s on a first run, 18.4 to 18.8 on later runs.
+
+**What did not help (all measured, none kept):**
+
+| Tried | Result |
+|---|---|
+| Merging the hyper-connection chains into 3 launches instead of 12 per layer (about 780 fewer launches per token; our own kernels) | 17.9 -> 17.7: nothing. Small launches cost almost nothing in normal running; the card profiler made them look expensive (it waits after every step). Removed. |
+| 2 and 4 warps per row for the 5-bit dense product | 17.4 to 17.9 in every setting |
+| The AMD card's fabric, SoC and memory clocks pinned at the top (they floated at 1,444 of 2,051 MHz and 960 of 1,200 MHz while writing) | No change in writing, about +3% reading. Kept in `perf-mode` anyway: every clock of the card is now at its maximum, and profiler timings are 1.5 times as fast and steady. |
+| 14 / 16 / 20 processor threads (12 now) | 14 and 16: the same; 20: collapses to 3.5 tok/s; 6: slower (15) |
+| Threads kept spinning (`--poll 100`), deep processor idle states off | the same |
+| PCIe link power saving on the AMD card (it is on; the NVIDIA card and the SSD have it off) | cannot be switched off from the running system (firmware-controlled); not pursued |
+| Engine's non-waiting copies (`--moe-stream-async-h2d 1`) | the same: the wait only moves |
+| Prompt pieces of 256 / 128 tokens to give the card's pool more memory | pool 24 -> 25 experts per layer only; writing +0.4 tok/s, reading 210 -> 168 / 110 on 12,404 tokens. Not taken. |
+
+**What the engine's timeline (`GGML_TRACE`) shows per layer** (about 1.3 ms; 37 layers with experts on the
+processor): the card works 0.47 to 0.5 ms from the previous layer's expert results to this layer's expert
+choice; then the processor computes its experts for 0.57 to 0.7 ms while the card finishes its own share (pool
+experts and the shared expert) in about 0.26 ms and then waits. Per token: processor 21 ms, waiting for the card
+26 ms, copies 3 ms. Issuing the launches costs 0.6 ms per token.
+
+- The processor's expert step is the long pole. It reads about 14 MiB per layer at 26 GiB/s; the memory
+  delivers 36 to 38 GiB/s to 6 or more threads (measured with a plain read test; 4 modules, 2 x 8 + 2 x 16 GiB,
+  DDR4-3200).
+- The 5-bit dense kernel alone pulls matrices far beyond the cache at 508 to 553 GB/s from the card's memory
+  (`PERF_MATVEC=3`, patch 14), 96% of what the card has; in the running model the same products run at 410 to
+  480 GB/s (profiler, clocks pinned).
+
+**What helped:** patch 13, the post and combine weights of each layer's second mix moved into the card's idle
+window: 18.2 tok/s on a first run, 18.9 on later runs; the same text (checksum `0c0cac8682` in both orders).
+
+**For the next step:** `bench/handoff_bench.cpp` (a test program for the AMD card under ROCm). Handing 120 KB
+from the processor to the card: copy call from ordinary memory 43.8 us, from page-locked memory 26.8 us, queued
+copy 26.9 us; a kernel that reads the page-locked memory itself 16.1 us with its wait, against 10.9 us for an
+empty kernel with its wait. So card kernels can read the processor's memory directly, about 5 us for 120 KB.
