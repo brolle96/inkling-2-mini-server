@@ -14,8 +14,10 @@ not start again by themselves). Restarted 29 Nov 03:07 in order (uncensored, the
 the Flash-Next part resumed from 41.6 GB. Since then every download is restarted, resuming, when it is slower than
 100 KB/s for 2 minutes (`--speed-limit 100000 --speed-time 120`). After a server restart, start them again in that
 order: `setsid -f nohup /ai/models/<name>.sh >> /ai/models/<name>.log 2>&1 < /dev/null`.
-`Qwen3.8-Flash-Next-Uncensored-IQ4_XS/` (3 parts, 85.3 GB) done 29 Nov 04:06, all checksums OK. The DeepSeek Coder
-download started 04:06 (about 12.5 MB/s).
+`Qwen3.8-Flash-Next-Uncensored-IQ4_XS/` (3 parts, 85.3 GB) done 29 Nov 04:06, all checksums OK.
+`DeepSeek-V4.1-Flash-1017-Uncensored-Coder-IQ2_XXS/` (5 parts + Engram lookup table, 182.7 GB) done 29 Nov 08:08, all
+6 checksums OK, Engram linked as part 6. The DeepSeek Q2_K download started 08:09 (about 12.5 MB/s, expected done
+around 15:40).
 
 Server limits used here: 22 GB on the cards + about 45 GB of system memory, 1.2 TB free disk, about 12 MB/s
 download (about 43 GB per hour). Our llama.cpp is build 12826 (2026-11-27), so it is new enough for every
@@ -114,7 +116,7 @@ keep memory mapping on; thinking on by default.
 **AtomicChat Q2_K queued 2026-11-28 21:53** (the user's choice): `/ai/models/queue-deepseek-q2k.sh` (copy in
 `server/queue-deepseek-q2k.sh`, log `queue-deepseek-q2k.log`) waits for the three other download scripts, then fetches
 the 8 parts into `/ai/models/DeepSeek-V4.1-Flash-1017-Uncensored-Q2_K/`, pinned to repo version `f64db73` and checked
-by SHA-256. Expected done around midday 2026-11-29. Free disk afterwards about 565 GB.
+by SHA-256. Started 29 Nov 08:09, expected done around 15:40. Free disk afterwards about 880 GB.
 
 | Option | Size | Engine | Notes |
 |---|---|---|---|
