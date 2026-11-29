@@ -32,9 +32,14 @@ At 15:32 the boot service had nothing left on its own list and stopped by itself
 log `queue-flashnext-abliterated.log`) waits for the Q2_K queue, then fetches parts 1 to 3 of mrfakename's uncensored
 4-bit Flash-Next (82.5 GB, pinned to repo version `edbc213`) into `/ai/models/Qwen3.8-Flash-Next-Abliterated-UD-Q4_K_XL/`
 as `Qwen3.8-Flash-Next-Abliterated-UD-Q4_K_XL-0000N-of-00004.gguf`, and makes part 4 a hard link to the 3-bit file's
-part 4 after checking it (same SHA-256 `5de8b5db...`). Started 15:32 (part 1 done, checksum OK), expected done
-around 17:30. It is also on the boot service's
-list. Was started by hand (`setsid nohup`), so `systemctl stop model-downloads` does not stop it until a restart.
+part 4 after checking it (same SHA-256 `5de8b5db...`). Started 15:32, **done 29 Nov 17:22**: parts 1 to 3 checksums
+OK, the 3-bit file's part 4 checked again (OK) and hard-linked as part 4 (same inode, no extra disk space). Not tested yet.
+
+**All downloads finished 29 Nov 17:22 with every checksum OK.** At the user's order the download scripts were then
+removed from the server: `queue-uncensored.sh`, `queue-deepseek-coder.sh`, `queue-deepseek-q2k.sh`,
+`queue-flashnext-abliterated.sh`, `downloads-at-boot.sh` and the old `Qwen3.8-Flash-Next-UD-IQ3_XXS/fetch-parts.sh`;
+`model-downloads.service` was disabled and deleted (`systemctl daemon-reload`). Before that, the copies in the
+project's `server/` folder were checked to be byte-identical (SHA-256). The logs `/ai/models/queue-*.log` are kept.
 
 Server limits used here: 22 GB on the cards + about 45 GB of system memory, 1.2 TB free disk, about 12 MB/s
 download (about 43 GB per hour). Our llama.cpp is build 12826 (2026-11-27), so it is new enough for every
