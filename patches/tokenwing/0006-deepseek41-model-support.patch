@@ -261,6 +261,32 @@ index 1d83444..f5d57d6 100644
  }
  
  static inline float op_floor(float x) {
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index af5edc2..951b058 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -459,6 +459,10 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
+ #ifndef GGML_HIP_RDNA2_NWARPS
+ #define GGML_HIP_RDNA2_NWARPS 2
+ #endif
++// the same for the K-quant types (DeepSeek V4.1's dense weights are Q5_K); 1 = one warp per row, as the table had it
++#ifndef GGML_HIP_RDNA2_NWARPS_K
++#define GGML_HIP_RDNA2_NWARPS_K 1
++#endif
+ 
+ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
+     if (table_id == MMVQ_PARAMETERS_GENERIC) {
+@@ -559,6 +563,10 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
+                 case GGML_TYPE_Q5_1:
+                 case GGML_TYPE_Q8_0:
+                     return GGML_HIP_RDNA2_NWARPS;
++                case GGML_TYPE_Q4_K:
++                case GGML_TYPE_Q5_K:
++                case GGML_TYPE_Q6_K:
++                    return GGML_HIP_RDNA2_NWARPS_K;
+                 default:
+                     return 1;
+             }
 diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
 index d015e7d..4e690ef 100644
 --- a/ggml/src/ggml-cuda/topk-moe.cu
@@ -1312,10 +1338,10 @@ index ac84db8..3a02875 100644
  ggml_tensor * llama_model_deepseek4::graph::build_hc_post(
 diff --git a/src/models/deepseek41.cpp b/src/models/deepseek41.cpp
 new file mode 100644
-index 0000000..11ff098
+index 0000000..f954361
 --- /dev/null
 +++ b/src/models/deepseek41.cpp
-@@ -0,0 +1,938 @@
+@@ -0,0 +1,946 @@
 +#include "models.h"
 +#include "llama-impl.h"
 +
@@ -2207,6 +2233,11 @@ index 0000000..11ff098
 +        }
 +
 +        // the reference normalizes only when it routes to more than one expert
++        // The expert streaming's guess for the next layer's experts (TokenWing; all null without --moe-stream): the next
++        // layer's router and selection bias, run on this layer's own router input (pred_in stays null). The next router
++        // really reads a hyper-connection mix after one more attention block, so this is a rough guess; it decides only
++        // what is fetched ahead, never what is computed
++        const llm_graph_moe_guess g = moe_guess_routers(model, il);
 +        ggml_tensor * moe_out = build_moe_ffn(cur,
 +                layer.ffn_gate_inp,
 +                layer.ffn_up_exps,
@@ -2217,7 +2248,10 @@ index 0000000..11ff098
 +                LLM_FFN_SILU, hparams.expert_weights_norm && hparams.n_expert_used() > 1,
 +                hparams.expert_weights_scale,
 +                (llama_expert_gating_func_type) hparams.expert_gating_func,
-+                il, logits);
++                il, logits,
++                /* gate_up_exps = */ nullptr, /* up_exps_s = */ nullptr, /* gate_exps_s = */ nullptr, /* down_exps_s = */ nullptr,
++                /* selected_experts_in = */ nullptr,
++                g.gate_inp_next, g.probs_b_next, /* pred_in = */ nullptr);
 +        cb(moe_out, "ffn_moe_out", il);
 +
 +        ggml_tensor * ffn_shexp = build_ffn(cur,

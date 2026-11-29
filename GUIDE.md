@@ -558,7 +558,7 @@ from the answer.
 
 | At 196K context | Speed |
 |---|---|
-| Writing, short repeated test | 13.5 tok/s |
+| Writing, short repeated test | 14.2 tok/s |
 | Writing after a fresh 2,400-token prompt | about 10 tok/s |
 | Reading a prompt | about 50 tok/s (a 10,000-token prompt takes over 3 minutes) |
 
@@ -581,12 +581,16 @@ from the answer.
 
 **Not done yet, most useful first**
 
-- Reading speed. This model type cannot use TokenWing's fast prompt mode (layer-major), and its expert formats
-  (IQ1_M, IQ2_XXS, IQ2_XS) are not covered by TokenWing's fast multi-token processor kernels.
-- The model does not hand an expert prediction to the streaming code (as qwen4exp and flint do), so nothing is
-  fetched ahead and our cache warm-up (patch 4) cannot work yet. With 8 MB experts the processor's step waits for
-  system memory, so this should pay here.
-- The card's time (38 to 66 ms per token) has not been profiled for this model.
+- Reading speed. It is limited by the SSD: every piece of 512 prompt tokens needs nearly all experts of every
+  layer, and about 30% of them are not in memory. TokenWing's layer-by-layer prompt mode (layer-major) reads each
+  expert once per prompt instead of once per piece, but it exists only for three model types; adding it for this
+  one is the big job. Its expert formats are also not covered by TokenWing's fast multi-token processor kernels.
+- Done 29 Nov 11:00: the model now hands the engine a prediction of the next layer's experts (13.5 to 14.2 tok/s,
+  disk waits halved). The cache warm-up (patch 4) does **not** help this model: its processor step is limited by
+  the arithmetic of the 1-bit and 2-bit formats, not by memory.
+- The card's 38 ms per token: the 5-bit (Q5_K) matrix products are the largest item (about 17 ms in the profile,
+  at roughly half the card's memory speed). A faster 5-bit product for this card is the largest open gain for
+  writing; then faster processor kernels for IQ1_M / IQ2_XXS / IQ2_XS, and the merged selection step for this router.
 - The 4-bit DeepSeek files (445 to 500 GB) were not tried.
 
 ### 6.1 Status at a glance (2026-11-28)

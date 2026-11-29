@@ -1122,3 +1122,31 @@ Script: `server/prep-deepseek41-tokenwing.sh`, result in `/ai/models/DeepSeek-V4
   TokenWing against mainline on ROCm: same best token 8 of 8, largest difference among shared top tokens 1.37.
   Mainline on ROCm against mainline on Vulkan: 2.22. Example, " Paris": TokenWing -0.134, mainline ROCm -0.173,
   mainline Vulkan -0.598. So the port computes what mainline computes on the same card path.
+
+### DeepSeek V4.1 Flash in TokenWing, first speed work (2026-11-29 10:45 to 11:00)
+
+All at 196K context, `-ub 512`, 5 GiB memory margin, both cards, short repeated prompt (128 tokens written).
+
+| Change | Write, tok/s | Total per token | Card busy | Processor | Disk wait |
+|---|---|---|---|---|---|
+| As ported | 13.5 | 63.3 ms | 38.5 ms | 24.4 ms | 1.06 ms |
+| The model hands the engine a prediction of the next layer's experts (now in patch 6) | **14.2** | 60.7 ms | 38.2 ms | 23.9 ms | 0.48 ms |
+| + cache warm-up (`MOE_STREAM_WARM=1`) | 13.4 | 68.7 ms | 43.0 ms | 25.3 ms | 1.78 ms |
+| 5-bit matrix products with 2 / 4 warps per row (`GGML_HIP_RDNA2_NWARPS_K`) | 14.3 / 14.4 | 60.7 / 62.8 ms | 38.1 / 40.1 ms | 23.9 ms | |
+
+- The prediction is the next layer's router run on this layer's own router input. With it the engine fetches ahead:
+  the "no prediction" reads are gone, and 96 to 98% of the predicted experts are ready when predicted.
+- The processor's expert step is limited by arithmetic here, not by memory: the down step takes 254 µs per layer
+  as it is and 211 µs with the weights already in cache (6.7 MB, 1-bit and 2-bit formats). So the cache warm-up
+  does not help this model. The merged gate + up step does not engage either (the model uses the clamped form).
+- Card profile (`GGML_CUDA_PROFILE=1`): 2,693 launches per token. The largest items: 5-bit (Q5_K) matrix products,
+  221 per token, 17.3 ms in the profile (a 27.5 MiB matrix in 98 µs, about 295 GB/s; 8-bit matrices of that size
+  run at 375 to 560 GB/s on this card); the small F32 products of the hyper-connection weights (20480 rows of
+  24), 78 per token at 42 µs; 82 sorts per token at 28 µs (this model's router does not use the merged
+  selection step); the attention step, 40 per token at 80 µs.
+- Warps per row for the 5-bit products make no difference, as for the 8-bit ones on Qwen.
+
+What would add speed, by size: a faster 5-bit product for this card (up to about 8 ms per token), faster
+processor kernels for IQ1_M / IQ2_XXS / IQ2_XS (the processor's 24 ms), the merged selection step for this
+router, and for reading the layer-by-layer prompt mode (reading is limited by the SSD: every piece of 512 tokens
+needs nearly all experts of every layer, and about 30% of them are not in memory).
