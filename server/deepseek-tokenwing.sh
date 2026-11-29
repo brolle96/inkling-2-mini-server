@@ -31,14 +31,21 @@
 # at the same time as run-server, inkling-196k or qwen-tokenwing (same port, same cards): stop one before starting
 # the other.
 #
-# Installed on the server as /ai/models/deepseek-tokenwing. Settings: CTX (context size), PORT, HOST, NV_LAYERS
-# (layers whose experts sit on the NVIDIA card), RAM_FREE (system memory the engine leaves alone; reading a long
-# prompt needs about 2 GiB of it).
+# The NVIDIA card as a co-processor (COPROC=1, the default for the Coder build since 2026-11-30; our patch 16):
+# instead of all experts of three layers it holds 14 often-used experts of EVERY layer and computes the ones a
+# written token picks while the processor computes the others. Writing a 600-token rewrite: 18.2 to 18.9 tok/s
+# before, 19.0 to 19.6 with it; new code after a fresh 12,400-token prompt 15.9 to 16.3 (15.6 after 40,500
+# tokens); reading 230 tok/s on 12,400 tokens. COPROC=0 gives the old layout (NV_LAYERS). The full model keeps
+# the old layout (not measured with the co-processor).
+#
+# Installed on the server as /ai/models/deepseek-tokenwing. Settings: CTX (context size), PORT, HOST, COPROC,
+# NV_LAYERS (layers whose experts sit on the NVIDIA card when COPROC=0), RAM_FREE (system memory the engine leaves
+# alone; reading a long prompt needs about 2 GiB of it), BIN (the engine build).
 #
 # The engine cannot send data out: the build has no HTTPS support, and DO_NOT_TRACK=1 is set as well.
 
 HERE=/ai/models
-BIN=/ai/tokenwing/build-dl-noomp/bin/llama-server
+BIN=${BIN:-/ai/tokenwing/build-dl-noomp/bin/llama-server}
 KEY_FILE=$HERE/api-keys.txt
 PORT=${PORT:-9931}
 HOST=${HOST:-0.0.0.0}
@@ -55,11 +62,13 @@ coder)
     MODEL=$HERE/DeepSeek-V4.1-Flash-1017-Uncensored-Coder-IQ2_XXS-tokenwing/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-IQ2_XXS.tokenwing-00001-of-00002.gguf
     ALIAS=DeepSeek-V4.1-Flash-Coder
     NV_LAYERS=${NV_LAYERS:-0,1,2}
+    COPROC=${COPROC:-1}
     ;;
 full)
     MODEL=$HERE/DeepSeek-V4.1-Flash-1017-Uncensored-Q2_K-tokenwing/DeepSeek-V4.1-Flash-1017-Uncensored-3.58bpw-Q2_K.tokenwing-00001-of-00002.gguf
     ALIAS=DeepSeek-V4.1-Flash-Full
     NV_LAYERS=${NV_LAYERS:-2}
+    COPROC=${COPROC:-0}
     ;;
 *)
     echo "unknown model '$WHICH': use coder or full"
@@ -103,6 +112,14 @@ start)
     [ -f /etc/profile.d/rocm.sh ] && source /etc/profile.d/rocm.sh
     [ -f /etc/profile.d/cuda.sh ] && source /etc/profile.d/cuda.sh
 
+    # the NVIDIA card: a co-processor for hot experts of every layer, or all experts of the layers NV_LAYERS
+    if [ "$COPROC" = 1 ]; then
+        export MOE_COPROC=CUDA0
+        NV_ARGS=(--moe-stream-gpu-layers 0)
+    else
+        NV_ARGS=(--moe-stream-gpu-layers-device "CUDA0=$NV_LAYERS")
+    fi
+
     # only this server is stopped if memory runs out: its own memory limit, no swap
     MEMMAX=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) / 1024 - 3072 ))
 
@@ -112,7 +129,7 @@ start)
         -c "$CTX" -ctk f16 -ctv f16 -np 1 -t 12 -b 2048 -ub 512 --cache-ram 0 --ctx-checkpoints 2 \
         --jinja --reasoning-format deepseek \
         --moe-stream model --moe-stream-ram-free "$RAM_FREE" \
-        --moe-stream-gpu-layers-device "CUDA0=$NV_LAYERS" \
+        "${NV_ARGS[@]}" \
         --moe-stream-overlap 1 --moe-stream-pred-shared 1 --moe-stream-chunk-prefetch 512 \
         --moe-stream-gpu-waves 32 --moe-stream-copy-ahead 2 --moe-stream-io-wake chunk --moe-stream-promote 1 --moe-stream-guess-cap 2 \
         --moe-stream-policy decay --moe-stream-prompt-end recency --moe-stream-cpu-skip-zero 1 \
