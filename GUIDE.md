@@ -1103,6 +1103,13 @@ What was found on the way (numbers in `bench/results.md`):
   far slower; AMDVLK is discontinued.
 - Other models at or above the Inkling coding baseline that fit here: only Qwen3.8-27B (already on disk, equal on
   published scores).* Qwen3.6-35B-A3B and Ornith 1.5 score below the baseline.*
+- Checked 29 Nov (owner asked): Ternary Bonsai 2.5 27B (PrismML, 24 Nov, `prism-ml/Ternary-Bonsai-2.5-27B-GGUF`,
+  Apache 2.0) is Qwen3.8-27B squeezed to 1.76 bits per weight (5.93 to 7.67 GB). Below the baseline: by PrismML's
+  own numbers it keeps 90% of full Qwen3.8-27B on agentic coding (SWE-bench Verified 75.6, Terminal-Bench 2.1 60.1,
+  DeepSWE 27.0; the Inkling card gives Inkling 79.2 / 71.6 / 48.2), so it is a weaker copy of a model already on disk.
+  Only its `Q2_0` file (7.67 GB) runs here: our builds already have the Bonsai support (#29600), Q2_0 kernels and the
+  Vulkan Hadamard kernels (#29772). The smaller packings (PTQ1_0, PQ2_0) need PrismML's fork, which has CUDA, Metal
+  and SYCL kernels only. Not downloaded.
 - Quality of the current Inkling file: mostly native precision; Unsloth reports divergence ~0.011 against their 8-bit
   version.* A 17.6 GB ggml-org file keeps all experts native with everything else 8-bit.*
 
