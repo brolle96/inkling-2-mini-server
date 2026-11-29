@@ -14,6 +14,8 @@ not start again by themselves). Restarted 29 Nov 03:07 in order (uncensored, the
 the Flash-Next part resumed from 41.6 GB. Since then every download is restarted, resuming, when it is slower than
 100 KB/s for 2 minutes (`--speed-limit 100000 --speed-time 120`). After a server restart, start them again in that
 order: `setsid -f nohup /ai/models/<name>.sh >> /ai/models/<name>.log 2>&1 < /dev/null`.
+`Qwen3.8-Flash-Next-Uncensored-IQ4_XS/` (3 parts, 85.3 GB) done 29 Nov 04:06, all checksums OK. The DeepSeek Coder
+download started 04:06 (about 12.5 MB/s).
 
 Server limits used here: 22 GB on the cards + about 45 GB of system memory, 1.2 TB free disk, about 12 MB/s
 download (about 43 GB per hour). Our llama.cpp is build 12826 (2026-11-27), so it is new enough for every
