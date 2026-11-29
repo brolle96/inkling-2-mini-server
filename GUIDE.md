@@ -375,6 +375,16 @@ same cards): stop one before starting the other. It switches full-performance mo
 `/ai/models/inkling-196k.log`. Checked 2026-11-28: reachable from the Mac, requests without the key are refused,
 a chat answer wrote at 64.6 tok/s, and a tool call was returned correctly.
 
+**Reading tuned on 2026-11-29 (18:15): 580 -> 820 tok/s on a short prompt, 326 -> 507 with 103,000 tokens.**
+`inkling-196k` now starts the build `/ai/llama.cpp-fusion/build-cuda-vulkan-nomma` (branch `test-loads5`,
+patches 11 to 13 in `patches/`): the GTX 1660 no longer runs tensor-core kernels it has no hardware for (build
+flags `-DCMAKE_CUDA_FLAGS=-DGGML_CUDA_NO_TURING_MMA -DGGML_CUDA_FORCE_MMQ=ON`; `build_nomma.sh` in that tree
+builds it), the batched expert step skips empty columns, and the prompt's attention uses tile settings measured
+for this card. Writing is unchanged (64 tok/s short, 62 after 14,700 tokens, 50 to 52 with 103,000 loaded): its
+large steps run at 63 to 97% of the AMD card's memory speed. Numbers, the 25 attention settings tried and the
+accuracy check: `bench/results.md`, section of 29 Nov 17:00. `build-cuda-vulkan` is the build before these
+changes (`BIN=... inkling-196k start` runs it). The table and command below are the state of 28 Nov.
+
 **The uncensored Inkling 2 Mini (added 2026-11-29 17:00)** runs with the same script:
 
 ```bash
@@ -383,7 +393,7 @@ a chat answer wrote at 64.6 tok/s, and a tool call was returned correctly.
 
 It serves Inkling 2 Mini Heretic (JoaoZaokk, UD-Q4_K_M) under the name `Inkling-2-Mini-Uncensored`; OpenCode on
 the Mac lists it as `llama/Inkling-2-Mini-Uncensored`. `start` without a word is the normal model; `stop` and
-`status` are the same for both. Same speed and memory as the normal model (575 to 582 read, 64 write at 196K).
+`status` are the same for both. Same speed and memory as the normal model (818 to 828 read, 64 write at 196K with the tuned build).
 The download (`Inkling-2-Mini-Heretic-UD-Q4_K_M.gguf`) does not load in llama.cpp: it was written in another
 layout (`inkling2`, 48 blocks). `/ai/models/inkling2-to-loop-layout.py` rewrites it without changing a weight
 into `Inkling-2-Mini-Heretic-UD-Q4_K_M.loop.gguf`, the file that runs; its `--check` mode proves the result has

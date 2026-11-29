@@ -1,7 +1,8 @@
 #!/bin/bash
 # Inkling 2 Mini on the patched llama.cpp with the best layout found on 2026-11-28:
 # 196K context, layers 18-22 on the NVIDIA card, everything else on the AMD card.
-# About 590 tok/s reading and 65 tok/s writing on a short prompt, 53 writing with 100K tokens loaded.
+# Since the reading work of 2026-11-29: about 820 tok/s reading and 64 tok/s writing on a short prompt, about 495
+# reading and 52 writing with 100K tokens loaded (before: 580 / 64 and 326 / 52).
 #
 #   inkling-196k start               start the normal model (takes about 20 seconds)
 #   inkling-196k start uncensored    start the UNCENSORED model instead (see below)
@@ -22,7 +23,9 @@
 # Installed on the server as /ai/models/inkling-196k. Settings: CTX (context size), PORT, HOST.
 
 HERE=/ai/models
-BIN=/ai/llama.cpp-fusion/build-cuda-vulkan/bin/llama-server
+# the build with the GTX 1660 kernel switch, the expert-step fix and the RDNA2 attention settings (patches 11 to 13,
+# 2026-11-29); build-cuda-vulkan is the build before them
+BIN=${BIN:-/ai/llama.cpp-fusion/build-cuda-vulkan-nomma/bin/llama-server}
 KEY_FILE=$HERE/api-keys.txt
 PORT=${PORT:-9931}
 HOST=${HOST:-0.0.0.0}

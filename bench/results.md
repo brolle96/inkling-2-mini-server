@@ -1451,3 +1451,71 @@ numbers should hold.
 
 Start: `/ai/models/inkling-196k start uncensored` (name `Inkling-2-Mini-Uncensored`); `start` without a word is
 the normal model as before.
+
+## 2026-11-29 17:00 to 18:15, Inkling 2 Mini (uncensored) tuned for reading: +42% to +56%
+
+The owner asked to tune the uncensored Inkling for read and write speed with what the other models taught us.
+Same layout as before (196K context, 8-bit cache, layers 18 to 22 on the NVIDIA card), the uncensored file,
+`bench.py`. Three changes, all in `/ai/llama.cpp-fusion` (branch `test-loads5`, build `build-cuda-vulkan-nomma`),
+patches 11 to 13 in `patches/`.
+
+| | Before (build of 28 Nov) | After | |
+|---|---|---|---|
+| Reading, short prompt (2,330 tokens) | 575 to 582 tok/s | **818 to 828** | +42% |
+| Reading, 14,663 tokens | 518 | **824** | +59% |
+| Reading, 103,065 tokens | 326 | **507** | +56% |
+| Writing, short prompt | 64.0 to 64.5 | 64.1 | unchanged |
+| Writing after 14,663 tokens | 61.8 | 62.0 | unchanged |
+| Writing with 103,065 tokens loaded (one run each) | 51.7 | 50.1 | unchanged within one run's spread |
+
+After a 103,000-token prompt the same server reads later prompts about 5 to 10% slower (780 on the short
+prompt, 745 on 14,663 tokens): 1.4 GB of the AMD card's working buffers have then moved into system memory and
+stay there. That was so before these changes too (554 on the short prompt). A restart clears it.
+
+**1. The GTX 1660 ran tensor-core kernels (patch 11, the lesson of DeepSeek's patch 9).** This build's NVIDIA
+module had the same flaw: the card has no tensor cores and executed those kernels in a slow fallback for its
+five layers. Build switch `GGML_CUDA_NO_TURING_MMA` (with `-DGGML_CUDA_FORCE_MMQ=ON`): reading 580 -> 746 to 755
+on the short prompt, 518 -> 732 on 14,663 tokens. Output: the same 256 tokens, probabilities equal to 0.003.
+
+**2. The batched expert step computed empty columns (patch 12).** Where time went in a 14,663-token prompt after
+change 1 (20.3 s; the AMD card's step timer): experts 6.67 s, small steps 3.41 s, attention 3.29 s, 8-bit
+products 1.91 s, and about 5 s for the 1660's five layers and the hand-overs. The expert shader packs each
+expert's tokens into tiles of 64 columns and, on cards without cooperative matrices, computed a tile's unused
+columns in full; the cooperative-matrix path already skipped them. Now skipped per warp and per sub-block:
+experts 6.67 -> 5.91 s. `test-backend-ops -o MUL_MAT_ID` on the AMD card: no failure. Output unchanged.
+
+**3. Prompt attention settings for this card (patch 13, the lesson of DeepSeek's patch 10).** The attention
+shader ran at 6,200 GFLOPS where the 8-bit matrix product reaches 20,000. A 16-bit cache does not help here
+(6,500). The shader's tile settings for this card type were the limit. Test switches added, 25 settings
+measured (per call at 13,824 cache rows / at the 1,536-row window):
+
+| Rows per group, row groups, columns, occupancy limiter | Full attention | Window attention |
+|---|---|---|
+| 8, 1, 32, 30 KB (the general choice) | 13.9 ms | 1.51 ms |
+| 16, 4, 32, 30 KB | 10.5 | |
+| 8, 1, 64, 30 KB | 10.3 | |
+| 8, 1, 32, off | 11.0 | |
+| 16, 4, 32, off | 7.6 | 0.73 |
+| **16, 4, 64, off** | **7.3** | **0.71** |
+| 32, 4, 32, off | 8.4 | 0.84 |
+| 16, 4, 128, off | 8.9 | 0.95 |
+| 8, 1, 32, staged in shared memory | 16.8 | |
+
+The best one is now the default for RDNA2 cards on prompt batches with head size 128
+(`GGML_VK_FA_RDNA2_PROMPT=0` restores the general choice). `test-backend-ops -o FLASH_ATTN_EXT` on the AMD
+card: 5,861 cases, no failure. The new settings change rounding: against a full-precision run
+(`GGML_VK_DISABLE_F16=1`) the old and the new settings deviate equally (95th percentile of the top-candidate
+probability difference 0.0296 and 0.0293, largest 0.082 and 0.064; both keep the same text for 164 tokens).
+With the 8-bit cache any rounding change shows at uncertain tokens; two full-precision runs with different
+tile settings differ by as much.
+
+**Writing: at the card's memory speed.** One written token on the AMD card (12.75 ms with the timer on):
+8-bit products 4.57 ms, small steps 3.81 ms (1,358 launches), experts 3.64 ms, attention 0.74 ms. The large
+steps run at 63 to 97% of the card's memory speed (output layer 97%, expert steps 82% and 63%, 8-bit products
+82%). With 100,000 tokens loaded the 8 full-attention passes read 224 MB of cache each, about 85% of memory
+speed; only a smaller cache format would change that. The 1660's batched products are at that card's own limit
+too (3.7 TFLOPS in `test-backend-ops perf`). What is left for writing: merging small steps (estimate 5%), the
+loop controller's 32-bit matrices (2%), the 1660's single-token kernels (3%).
+
+Daily script: `/ai/models/inkling-196k` now starts the tuned build (`BIN` overrides it; `build-cuda-vulkan` is
+the build before these patches). Through the daily port: 810 to 818 read, 64 write.
