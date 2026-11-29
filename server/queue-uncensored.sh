@@ -18,7 +18,7 @@ get() { # url, file name, local folder, sha256
   cd "$3" || exit 1
   if [ -f "$2" ]; then log "have $2"; return; fi
   log "start $2"
-  until $LOW curl -L --fail -s -S -C - --retry 30 --retry-delay 10 -o "$2.part" "$1/$2"; do
+  until $LOW curl -L --fail -s -S -C - --retry 30 --retry-delay 10 --speed-limit 100000 --speed-time 120 -o "$2.part" "$1/$2"; do
     log "retry $2"; sleep 30
   done
   log "checking $2"
@@ -34,7 +34,7 @@ get() { # url, file name, local folder, sha256
 if pgrep -f fetch-q4.sh > /dev/null; then
   log "waiting for fetch-q4.sh to finish"
   while pgrep -f fetch-q4.sh > /dev/null; do sleep 60; done
-  log "fetch-q4.sh finished: $(tail -1 $M/Qwen3.8-Flash-Next-UD-Q4_K_XL/download.log)"
+  log "fetch-q4.sh finished"
 fi
 
 get "$INK_URL" Inkling-2-Mini-Heretic-UD-Q4_K_M.gguf "$M" \

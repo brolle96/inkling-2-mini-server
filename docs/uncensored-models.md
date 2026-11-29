@@ -8,6 +8,13 @@ fetches `/ai/models/Inkling-2-Mini-Heretic-UD-Q4_K_M.gguf` and the three parts i
 `/ai/models/Qwen3.8-Flash-Next-Uncensored-IQ4_XS/`, each checked against the SHA-256 that Hugging Face lists.
 Progress: `tail /ai/models/queue-uncensored.log`. Re-running the script resumes where it stopped.
 
+Log of the downloads: `Inkling-2-Mini-Heretic-UD-Q4_K_M.gguf` done 28 Nov 22:26, checksum OK. The server was shut
+down cleanly at 23:30 and came back at 23:46, which stopped all queue scripts (they are plain background jobs and do
+not start again by themselves). Restarted 29 Nov 03:07 in order (uncensored, then DeepSeek Coder, then DeepSeek Q2_K);
+the Flash-Next part resumed from 41.6 GB. Since then every download is restarted, resuming, when it is slower than
+100 KB/s for 2 minutes (`--speed-limit 100000 --speed-time 120`). After a server restart, start them again in that
+order: `setsid -f nohup /ai/models/<name>.sh >> /ai/models/<name>.log 2>&1 < /dev/null`.
+
 Server limits used here: 22 GB on the cards + about 45 GB of system memory, 1.2 TB free disk, about 12 MB/s
 download (about 43 GB per hour). Our llama.cpp is build 12826 (2026-11-27), so it is new enough for every
 mainline file below (the cards ask for b11540 to b12600, or the qwen4exp support from PR #27742).

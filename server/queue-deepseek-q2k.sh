@@ -4,7 +4,7 @@
 #   AtomicChat/DeepSeek-V4.1-Flash-1017-Uncensored-GGUF, folder 3.58bpw-Q2_K: 8 parts, 334.8 GB
 #   (part 3, 135 GB, is the lookup table). Runs on mainline llama.cpp as it is; no links needed.
 # Pinned to the repo version of 2026-11-28 so the checksums match. Safe to re-run: it resumes and skips finished
-# files. Runs at low disk and processor priority. Log: /ai/models/queue-deepseek-q2k.log
+# files. A download slower than 100 KB/s for 2 minutes is restarted (resumes). Runs at low disk and processor priority. Log: /ai/models/queue-deepseek-q2k.log
 M=/ai/models
 F=DeepSeek-V4.1-Flash-1017-Uncensored-3.58bpw-Q2_K
 URL=https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1017-Uncensored-GGUF/resolve/f64db7329d89507e6ea17fb2111841242209a863/$F
@@ -17,7 +17,7 @@ get() { # url, file name, local folder, sha256
   cd "$3" || exit 1
   if [ -f "$2" ]; then log "have $2"; return; fi
   log "start $2"
-  until $LOW curl -L --fail -s -S -C - --retry 30 --retry-delay 10 -o "$2.part" "$1/$2"; do
+  until $LOW curl -L --fail -s -S -C - --retry 30 --retry-delay 10 --speed-limit 100000 --speed-time 120 -o "$2.part" "$1/$2"; do
     log "retry $2"; sleep 30
   done
   log "checking $2"

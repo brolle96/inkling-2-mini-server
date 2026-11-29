@@ -3,7 +3,7 @@
 # Coder build (chosen 2026-11-28, see docs/uncensored-models.md in the project):
 #   Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-GGUF: 5 model parts (72.1 GB) + Engram lookup table (110.6 GB)
 # Pinned to the repo version of 2026-11-28 so the checksums match. Safe to re-run: it resumes and skips finished
-# files. Runs at low disk and processor priority. Log: /ai/models/queue-deepseek-coder.log
+# files. A download slower than 100 KB/s for 2 minutes is restarted (resumes). Runs at low disk and processor priority. Log: /ai/models/queue-deepseek-coder.log
 M=/ai/models
 URL=https://huggingface.co/Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-GGUF/resolve/cfe5da6df1b4e22baf864e33f5132a6202c821e3
 D=$M/DeepSeek-V4.1-Flash-1017-Uncensored-Coder-IQ2_XXS
@@ -16,7 +16,7 @@ get() { # url, file name, local folder, sha256
   cd "$3" || exit 1
   if [ -f "$2" ]; then log "have $2"; return; fi
   log "start $2"
-  until $LOW curl -L --fail -s -S -C - --retry 30 --retry-delay 10 -o "$2.part" "$1/$2"; do
+  until $LOW curl -L --fail -s -S -C - --retry 30 --retry-delay 10 --speed-limit 100000 --speed-time 120 -o "$2.part" "$1/$2"; do
     log "retry $2"; sleep 30
   done
   log "checking $2"
