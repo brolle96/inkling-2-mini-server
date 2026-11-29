@@ -443,13 +443,97 @@ a chat answer wrote at 64.6 tok/s, and a tool call was returned correctly.
    chosen or written.
 7. **OpenCode settings** for long sessions: prompt cache (`-cms 2048`, `--cache-ram 16384`), a helper slot for
    titles and summaries. Not started.
-8. **Qwen3.8-Flash-Next:** its own hand-over file, `docs/next-session-qwen3.8-flash-next.md`. Research before the first load (what is in the file, llama.cpp support, quality of the 3-bit file, coding test, first test plan): `docs/qwen3.8-flash-next-research.md`.
+8. **Qwen3.8-Flash-Next:** running on TokenWing since 28 Nov, state and next steps in **§6.0a**. Older hand-over file: `docs/next-session-qwen3.8-flash-next.md`. Research before the first load (what is in the file, llama.cpp support, quality of the 3-bit file, coding test, first test plan): `docs/qwen3.8-flash-next-research.md`.
 
 **Tried and dropped** (so nobody repeats it): large work groups for the matrix shaders; more rows per group for the
 8-bit matrix shaders; `vec4` loop-controller shaders (step 10% faster, whole token unchanged); five layers on the
 NVIDIA card with the split alone at 196K (fits only with `-ub 256`, 128 MiB to spare); the output layer on the NVIDIA
 card (60.4); layers 18–21 only on the NVIDIA card (AMD card overflows); `power_dpm_force_performance_level = high`
 (does not hold the clock); processor governor (no effect); ROCm at 196K (out of memory).
+
+### 6.0a Qwen3.8-Flash-Next on TokenWing: where we stopped (2026-11-29)
+
+The Qwen3.8-Flash-Next speed work was **stopped on 2026-11-29 at 09:45** at the owner's word ("only the 4-bit file
+is of interest"). All numbers are in `bench/results.md` (sections of 28 and 29 Nov), our engine changes in
+`patches/tokenwing/` (README there lists them with their switches).
+
+**What exists on the server**
+
+| Thing | Where | State |
+|---|---|---|
+| Engine | `/ai/tokenwing` (TokenWing commit `2397632` + our patches 1 to 5, not committed there) | Builds: `build-dl-noomp` (**use this one**: both cards, no OpenMP), `build-dl`, `build-hip` (AMD only, has the tools), `build-vulkan` (slow) |
+| 3-bit file (Unsloth UD-IQ3_XXS) | `/ai/models/Qwen3.8-Flash-Next-UD-IQ3_XXS/…tokenwing.gguf` | Works, 30.7 tok/s (8K, short test) |
+| Uncensored IQ4_XS (AtomicChat, 3.86 bits on average) | `/ai/models/Qwen3.8-Flash-Next-Uncensored-IQ4_XS-tokenwing/` (2 files, repacked 29 Nov, bytes checked) | Works, 27 to 30 tok/s (table below). Its experts are 2- to 4-bit (gate and up IQ2_XS, down IQ4_NL): closer to the 3-bit file than to a 4-bit one |
+| 4-bit file (Unsloth UD-Q4_K_XL) | deleted on 29 Nov (§6.1) | Best measured before: 26.0 (8K), 22.9 to 23.1 (196K), 17 to 20 with fresh prompts |
+| Uncensored 4-bit (mrfakename, same experts as UD-Q4_K_XL) | downloading into `/ai/models/Qwen3.8-Flash-Next-Abliterated-UD-Q4_K_XL/` (§6.1) | **The file of interest.** Needs the preparation below before TokenWing can load it |
+| 8-bit lookup table | `/ai/models/Qwen3.8-Flash-Next-engram/` | Kept; fits any file whose lookup table is Unsloth's unchanged one |
+| Draft-head files | `/ai/models/unsloth/Qwen3.8-Flash-Next-GGUF/MTP/` | Not used: no gain in this engine (below) |
+| Daily start script | `/ai/models/qwen-tokenwing` (`server/qwen-tokenwing.sh`) | **Fails now**: it still names the deleted 4-bit file. To be pointed at the new 4-bit file |
+| Launch-cost test programs | `/ai/tokenwing-tests/` (`bench/rocm-launch/` in the project) | Stand-alone, AMD card |
+
+**Speeds of the uncensored IQ4_XS file** (both cards, the 1660 holds the experts of layers 4 to 7)
+
+| Context | Test | Write, tok/s | Setting |
+|---|---|---|---|
+| 8K | short repeated prompt | 28.7 to 29.0 | as before |
+| 8K | short repeated prompt | **30.2** | no prediction (`MOE_STREAM_GUESS_CHEAP=2`), 14 threads |
+| 196K | short repeated prompt | 28.2 | as before |
+| 196K | chat tasks (fresh prompts) | 27.0 | as before |
+| 196K | chat tasks (fresh prompts) | **27.5** | cache warm-up (`MOE_STREAM_WARM=1`) |
+
+**How a test server is started** (from the Mac, in the project folder; `SERVER` = the server's address; it listens on
+port 9941 of the server only):
+
+```bash
+ssh root@SERVER 'BIN=/ai/tokenwing/build-dl-noomp/bin/llama-server MODEL=/ai/models/Qwen3.8-Flash-Next-Uncensored-IQ4_XS-tokenwing/Qwen3.8-Flash-Next-Uncensored-AD-3.86bpw-IQ4_XS.tokenwing-00001-of-00002.gguf THREADS=12 MOE_STREAM_GUESS_HC_FUSED=1 MOE_STREAM_WARM=1 bash -s -- 196608 --device ROCm0,CUDA0 -ts 1,0 --moe-stream-gpu-layers-device CUDA0=4,5,6,7 --moe-stream-hip-mmvq 1 --moe-stream-hc-silu 1 --moe-stream-hc-q8 1 --moe-stream-hip-sync 1 --moe-stream-lookahead 1 --moe-stream-timing 1' < bench/start-tokenwing.sh
+```
+
+```bash
+ssh root@SERVER 'bash -s -- stop' < bench/start-tokenwing.sh
+```
+
+For small context put `MOE_STREAM_GUESS_CHEAP=2` in place of `MOE_STREAM_WARM=1`, `THREADS=14`, `RAMFREE=1536MiB`
+and `8192` in place of `196608`.
+
+**What we learned on 29 Nov** (details in `bench/results.md`)
+
+1. The server's stop at 23:30 on 28 Nov was a `shutdown now` typed in a terminal, not a memory problem.
+2. On the 4-bit file the processor's expert step waits for system memory: 365 µs per layer as it is, 159 µs when the
+   weights are already in the processor's cache. Our patch 4 reads the predicted experts into the cache while the
+   card works (`MOE_STREAM_WARM=1`, build without OpenMP). It was written for the 4-bit file and has **not been
+   measured there** (the file was gone). On files with small experts it helps little, because there the card sets
+   the pace.
+3. The card runs about 2,740 small programs per token, and each costs at least 2.4 µs to start on ROCm whatever it
+   does. No setting lowers that. More queues or the "any order" flag do not fit this engine's step order.
+4. When every expert fits in system memory (IQ4_XS file with four layers on the 1660), the prediction of the next
+   layer's experts is wasted work for the card: 3 ms per token. Our patch 5 removes it (`MOE_STREAM_GUESS_CHEAP`).
+   It gains 1 ms per token at small context and loses at 196K, where the processor is the slower side.
+5. A call with several tokens costs about 36 ms per token whatever the count. So a draft head (guessed tokens that
+   are checked in one call) gives nothing in TokenWing as it is.
+
+**When the uncensored 4-bit file has arrived** (the plan, most useful first)
+
+1. Prepare it for TokenWing like the old 4-bit file: merge the parts, split so that the lookup table is alone in
+   file 2, repack file 1. `/ai/models/prep-uncensored-tokenwing.sh` is the script used for the IQ4_XS file; copy it
+   and change the three names at its top (the split count stays 1223). About 10 minutes, needs about 230 GB free
+   while it runs.
+2. Optional, as on 28 Nov: use the 8-bit lookup table as file 2 (a second name for file 1 and a link to
+   `…engram-Q8_0.part2of2.gguf`). Only right if the edit left the lookup table unchanged (the notes in §6.1 say so).
+3. Start it as above with `--moe-stream-gpu-layers-device CUDA0=5,6,7` (three layers fit with 3 MB experts) and
+   **`MOE_STREAM_WARM=1`**. Measure with and without it: 8K short test, 196K short test, chat tasks.
+   Before: 26.0 / 22.9 to 23.1 / 17 to 20 tok/s.
+4. Put the best setting into `server/qwen-tokenwing.sh` (model path, `build-dl-noomp`, the switch), install it as
+   `/ai/models/qwen-tokenwing` and test from OpenCode (`llama/Qwen3.8-Flash-Next`).
+
+**Open points**
+
+- Patch 5 is not verified numerically. The engine's text is not the same from run to run even without changes, so
+  compare next-token probabilities (`bench/probe_next_token.py`, run it on the server against port 9941, once per
+  setting, giving the first result file as the second argument).
+- 30 tok/s on a real 4-bit file is **not reached** (26.0 at best, on the short test). What could still add speed
+  there, by our estimate: the warm-up (up to 10 ms of 38 per token if the prediction were always right; it is right
+  for about 57 to 69% of the experts), then fewer launches on the card.
+- The project's two Claude sessions share one project folder on the Mac. Commit only your own files.
 
 ### 6.1 Status at a glance (2026-11-28)
 
