@@ -1322,3 +1322,44 @@ of hot experts instead of three whole layers, fewer and merged small steps.
   about half a second). With simulated acceptance of 3 and 6 tokens (`--spec-synth-len`): 6.0 and 4.8 tok/s.
 - Not finished: a test of faster pool adaptation (every 2 tokens / shorter memory) was interrupted. The daily
   build does not have patch 12 yet (it is in `build-dev` and committed on the server's branch).
+
+### 6. The full 384-expert model set up next to the Coder build (15:45 to 16:50)
+
+The owner asked to set up the newly downloaded full model: DeepSeek V4.1 Flash 1017 uncensored, AtomicChat
+"3.58bpw Q2_K", 8 parts, 335 GB. It has 384 experts per layer (the Coder build has 192), experts at 2 to 3.5 bits
+(182 GiB against 61 GiB; IQ3_XXS 81 GiB, IQ2_XXS 32, IQ2_S 27, IQ3_S 18, MXFP4 16, IQ2_XS 5), dense parts in
+8-bit and 6-bit (7.3 GiB) and its own 5-bit lookup table (part 3, 126 GiB).
+
+- Preparation: `server/prep-deepseek41-q2k-tokenwing.sh` (parts 1, 2, 4 to 8 joined and repacked = file 1,
+  185.9 GiB; file 2 = a block-sharing copy of part 3 with the two "file 2 of 2" header numbers). 22 minutes, all
+  checks OK, file 1's tensors byte-identical to the download.
+- Start: `/ai/models/deepseek-tokenwing start full` (name `DeepSeek-V4.1-Flash-Full`); `start` without a word is
+  the Coder build as before. Loads in 24 s.
+- Placement at 196K: layer 2's experts whole on the 1660 (only one layer fits, 3.5 GiB), 82 experts per layer in
+  system memory (37.3 GiB) and 560 on the AMD card (6.8 GiB, 11 per layer + 131 that move with the text). That is
+  27% of the model's 15,360 experts in fast memory; the rest is on the SSD.
+- Answers checked on the test port and through the daily port: correct ('5', ' Chen', '1'; the rename task
+  rewritten correctly).
+
+| Full model, 196K context | Read | Write |
+|---|---|---|
+| 1,961-token prompt, 64 to 128 tokens written (daily port) | 50 tok/s | 4.9 to 5.3 tok/s |
+| 2,023-token file rewrite | 44 | 5.4 |
+| 12,404-token prompt | 102 | 5.3 |
+
+**Where a written token's time goes** (1,961-token prompt, 128 tokens, engine counters and the card profiler):
+
+| Part | Per token | What it is |
+|---|---|---|
+| Cards | about 89 ms | dense products 28 ms (283 calls; 8-bit 19 ms, 6-bit 10 ms), the experts held on the card 12 ms, and about 2,500 small steps (18 to 30 µs each when timed one by one) |
+| Processor | 58 to 61 ms | the experts held in system memory: about 124 per token x 12.5 MiB = 1.6 GiB of weights per token |
+| Waiting for the SSD | 40 to 68 ms | 19 to 21 experts per token that nothing predicted, plus predicted ones that arrive late; 610 to 646 MiB read per token |
+
+- Of a token's 229 expert picks: 32% are served from the AMD card's pool, 60% from system memory, 8% are not in
+  memory when needed. Another 7% are read from the SSD in time because the previous layer predicted them.
+- The SSD is not held back by its slot: PCIe 4 x4 link, 4.5 GiB/s measured with 12 MiB pieces (1, 8 and 16
+  readers). The engine reads about 3 GiB/s while writing and while reading a prompt, so two thirds of the drive.
+- Reading: a 1,961-token prompt reads 115 GiB from the SSD (64% of its expert picks are not in memory), 13 ms of
+  SSD waiting per token of 20. A prompt of 2,000 tokens or more touches nearly every expert of the model once,
+  so every such prompt costs about 40 to 60 s whatever its length; long prompts are fast per token for that
+  reason (102 tok/s at 12,404 tokens).

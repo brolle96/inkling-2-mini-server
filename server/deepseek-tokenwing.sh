@@ -16,12 +16,18 @@
 # The build needs our kernel changes: the NVIDIA module without the tensor-core path (patch 9; the GTX 1660 has
 # none and ran its prompt work 6 times slower with it) and sparse prompt attention on the AMD card (patch 10).
 #
-#   deepseek-tokenwing start     start it (takes about 30 seconds)
-#   deepseek-tokenwing stop      stop it
-#   deepseek-tokenwing status    is it running, and how full are the cards
+#   deepseek-tokenwing start         start the Coder build (takes about 30 seconds)
+#   deepseek-tokenwing start full    start the FULL model instead (see below)
+#   deepseek-tokenwing stop          stop it
+#   deepseek-tokenwing status        is it running, which model, and how full are the cards
 #
-# It serves this ONE model on the daily port (9931) under the name "DeepSeek-V4.1-Flash-Coder", with the same API
-# key as run-server. It is not the router: whatever model name a client asks for, this model answers. It cannot run
+# "full" = the complete DeepSeek V4.1 Flash 1017, uncensored (AtomicChat "3.58bpw Q2_K"): 384 experts per layer
+# instead of the Coder build's 192, experts at 2 to 3.5 bits (182 GiB against 61 GiB), dense parts in 8-bit and
+# 6-bit, its own 5-bit lookup table. Prepared by prep-deepseek41-q2k-tokenwing.sh. Only one layer's experts fit
+# on the NVIDIA card, and far fewer experts fit in memory, so it reads from the SSD much more.
+#
+# It serves ONE model on the daily port (9931) under the name "DeepSeek-V4.1-Flash-Coder" (Coder) or
+# "DeepSeek-V4.1-Flash-Full" (full), with the same API key as run-server. It is not the router: whatever model name a client asks for, this model answers. It cannot run
 # at the same time as run-server, inkling-196k or qwen-tokenwing (same port, same cards): stop one before starting
 # the other.
 #
@@ -33,15 +39,33 @@
 
 HERE=/ai/models
 BIN=/ai/tokenwing/build-dl-noomp/bin/llama-server
-MODEL=$HERE/DeepSeek-V4.1-Flash-1017-Uncensored-Coder-IQ2_XXS-tokenwing/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-IQ2_XXS.tokenwing-00001-of-00002.gguf
 KEY_FILE=$HERE/api-keys.txt
 PORT=${PORT:-9931}
 HOST=${HOST:-0.0.0.0}
 CTX=${CTX:-196608}
-NV_LAYERS=${NV_LAYERS:-0,1,2}
 RAM_FREE=${RAM_FREE:-5GiB}
 LOG=$HERE/deepseek-tokenwing.log
 PIDF=$HERE/deepseek-tokenwing.pid
+WHICHF=$HERE/deepseek-tokenwing.which
+
+# which model: "coder" (default) or "full" (the second word of the command, or WHICH=...)
+WHICH=${2:-${WHICH:-coder}}
+case "$WHICH" in
+coder)
+    MODEL=$HERE/DeepSeek-V4.1-Flash-1017-Uncensored-Coder-IQ2_XXS-tokenwing/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-IQ2_XXS.tokenwing-00001-of-00002.gguf
+    ALIAS=DeepSeek-V4.1-Flash-Coder
+    NV_LAYERS=${NV_LAYERS:-0,1,2}
+    ;;
+full)
+    MODEL=$HERE/DeepSeek-V4.1-Flash-1017-Uncensored-Q2_K-tokenwing/DeepSeek-V4.1-Flash-1017-Uncensored-3.58bpw-Q2_K.tokenwing-00001-of-00002.gguf
+    ALIAS=DeepSeek-V4.1-Flash-Full
+    NV_LAYERS=${NV_LAYERS:-2}
+    ;;
+*)
+    echo "unknown model '$WHICH': use coder or full"
+    exit 1
+    ;;
+esac
 
 AMD=$(for c in /sys/class/drm/card?/device; do [ "$(cat "$c/vendor" 2>/dev/null)" = 0x1002 ] && echo "$c"; done | head -1)
 
@@ -83,7 +107,7 @@ start)
     MEMMAX=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) / 1024 - 3072 ))
 
     setsid nohup systemd-run --scope -q -p MemoryMax=${MEMMAX}M -p MemorySwapMax=0 -- \
-        "$BIN" --host "$HOST" --port "$PORT" -m "$MODEL" --alias DeepSeek-V4.1-Flash-Coder \
+        "$BIN" --host "$HOST" --port "$PORT" -m "$MODEL" --alias "$ALIAS" \
         --device ROCm0,CUDA0 -ts 1,0 --load-mode dio -fit off -ngl 99 \
         -c "$CTX" -ctk f16 -ctv f16 -np 1 -t 12 -b 2048 -ub 512 --cache-ram 0 --ctx-checkpoints 2 \
         --jinja --reasoning-format deepseek \
@@ -108,6 +132,7 @@ start)
         --moe-stream-hip-mmvq 1 --moe-stream-hip-sync 1 \
         > "$LOG" 2>&1 < /dev/null &
     echo $! > "$PIDF"
+    echo "$WHICH" > "$WHICHF"
     echo 900 > "/proc/$(cat "$PIDF")/oom_score_adj" 2>/dev/null
 
     for _ in $(seq 1 150); do
@@ -117,7 +142,7 @@ start)
             exit 1
         fi
         if curl -s -m 2 "http://127.0.0.1:$PORT/health" 2>/dev/null | grep -q '"ok"'; then
-            echo "DeepSeek V4.1 Flash Coder (TokenWing) is ready on port $PORT, context $CTX"
+            echo "DeepSeek V4.1 Flash ($WHICH, name $ALIAS) is ready on port $PORT, context $CTX"
             mem
             exit 0
         fi
@@ -138,7 +163,7 @@ stop)
     ;;
 status)
     if running; then
-        echo "running (process $(cat "$PIDF")), port $PORT, health: $(curl -s -m 2 "http://127.0.0.1:$PORT/health" 2>/dev/null)"
+        echo "running: model '$(cat "$WHICHF" 2>/dev/null || echo coder)' (process $(cat "$PIDF")), port $PORT, health: $(curl -s -m 2 "http://127.0.0.1:$PORT/health" 2>/dev/null)"
     else
         echo "not running"
     fi

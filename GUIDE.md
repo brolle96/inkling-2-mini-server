@@ -567,6 +567,32 @@ Goal set by the owner on 29 Nov 13:40: **150 tok/s reading and 20 tok/s writing 
 prompts.** Reading is reached (it was 53 in the morning and 120 at noon). Writing is not; what limits it and what
 could still be built is at the end of this section.
 
+**The full model (set up 29 Nov 16:10).** The same script serves the complete DeepSeek V4.1 Flash 1017
+uncensored (AtomicChat "3.58bpw Q2_K": 384 experts per layer where the Coder build has 192, experts 182 GiB
+against 61 GiB, its own 5-bit lookup table) under the name `DeepSeek-V4.1-Flash-Full`:
+
+```bash
+/ai/models/deepseek-tokenwing start full
+```
+
+`start` without a word is the Coder build; `stop` and `status` are the same for both, and only one of the two
+runs at a time. The files are in `/ai/models/DeepSeek-V4.1-Flash-1017-Uncensored-Q2_K-tokenwing/`, made from the
+download by `prep-deepseek41-q2k-tokenwing.sh` (22 minutes). OpenCode on the Mac lists it as
+`llama/DeepSeek-V4.1-Flash-Full`.
+
+| Full model at 196K context (29 Nov 16:30) | Speed |
+|---|---|
+| Reading a 2,000-token prompt | 50 tok/s |
+| Reading a 12,400-token prompt | 102 tok/s |
+| Writing | about 5 tok/s |
+
+It is slower than the Coder build because only 27% of its experts fit in fast memory (82 per layer in system
+memory, 560 on the AMD card, layer 2 whole on the 1660); the rest comes from the SSD. One written token takes
+about 190 ms: cards 89 ms, processor 60 ms, waiting for the SSD 40 to 50 ms (19 experts per token that nothing
+predicted, 2.7 ms each). A prompt of 2,000 tokens or more touches nearly every expert once, so it costs 40 to
+60 s whatever its length. The SSD itself is fine (PCIe 4 x4, 4.5 GiB/s measured; the engine uses two thirds).
+Details and the list of what would speed it up: `bench/results.md`, section 6 of 29 Nov.
+
 **What was done** (numbers in `bench/results.md`, section of 29 Nov 09:50)
 
 1. TokenWing v0.2.0 did not know the model type `deepseek41`. Its code is mainline llama.cpp of late October with
