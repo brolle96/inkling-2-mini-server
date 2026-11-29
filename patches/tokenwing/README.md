@@ -2,7 +2,7 @@
 
 Base: see `BASE` (github.com/runmyai/tokenwing, branch `main`, commit `2397632`, release 0.2.0). The tree on the
 server is `/ai/tokenwing`, a git repository there with three branches: `main` (TokenWing as released), `our-patches`
-(patches 1 to 5) and `deepseek41` (patches 6 to 11 on top; the builds are made from this one since 2026-11-29). Apply in order with `git apply`. Each patch file is the whole difference of its source files against the base,
+(patches 1 to 5) and `deepseek41` (patches 6 to 12 on top; the builds are made from this one since 2026-11-29). Apply in order with `git apply`. Each patch file is the whole difference of its source files against the base,
 so a patch can carry more than one change (the table lists them).
 
 | Patch | What it does | Switch | Measured (4-bit Qwen3.8-Flash-Next, 8K context) |
@@ -18,6 +18,7 @@ so a patch can carry more than one change (the table lists them).
 | 0009 | **`GGML_CUDA_NO_TURING_MMA`**: a build switch for NVIDIA cards of the 1660's generation without tensor cores. ggml gives them the tensor-core kernels, which they run in a slow fallback; its own hint (compile the older-card code) is no longer possible with CUDA 13. The switch selects the plain integer kernels at the card's own level | cmake `-DCMAKE_CUDA_FLAGS=-DGGML_CUDA_NO_TURING_MMA -DGGML_CUDA_FORCE_MMQ=ON` | the 1660's expert step for 512 tokens 145 -> 25 ms; DeepSeek reading 137 -> 199 tok/s at 12,000 tokens |
 | 0010 | **Sparse mode for the "tile" attention kernel** (the kernel of cards without matrix instructions: RX 6000, NVIDIA before Volta, GTX 16xx). With the `n_kv_max` hint a group of queries reads only the rows one of them can see, through an index list, instead of every row with a mask. Index lists for groups of 2, 4, 16, 32 queries; 24 test cases for prompt batches in `test-backend-ops` | `GGML_CUDA_FA_TILE_SPARSE=0` off, `=2` one report line per call | DeepSeek reading at 196K: 155 -> 200 tok/s at 25,000 tokens, 107 -> 185 at 50,000, 158 at 104,000 |
 | 0011 | The card pool's ranking (VRAM follow) ages a prompt's tokens like reply words instead of adding 1 per pick with no ageing | `MOE_STREAM_VF_PROMPT_RECENCY=0` = old counts | after a 12,000-token prompt: picks from the card pool 41 -> 45%, writing 9.9 -> 10.3 tok/s |
+| 0012 | `deepseek41`: a reply token's shared expert goes into the engine's GPU window (the card computes it while the processor computes the routed experts) | `DSV41_SHEXP_WINDOW=0` = old order | writing after a 12,000-token prompt 11.8 -> 12.5 tok/s; in `build-dev` only so far |
 
 Builds: `build-hip` (ROCm only), `build-dl` (ROCm and CUDA as loadable modules, both cards), `build-dl-noomp` (the same
 with `-DGGML_OPENMP=OFF`: the processor backend's own worker threads, a slightly faster expert step), `build-vulkan`.

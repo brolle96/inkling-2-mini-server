@@ -1300,3 +1300,25 @@ weights per token (115 expert uses of 8.5 MB), close to what its memory delivers
 small steps per layer. Ideas not built yet, largest first: the shared expert of each layer computed on the 1660
 while the processor works (about 8 ms), a faster 5-bit product for this card, the 1660's memory as a second pool
 of hot experts instead of three whole layers, fewer and merged small steps.
+
+### 5. Writing, continued (15:20 to 15:45; paused at the owner's word to set up the full model)
+
+- Patch 12: each layer's shared expert (three dense products) was computed on the AMD card *after* the processor
+  had finished the layer's experts. It now goes into the engine's "window", the time the card has while the
+  processor computes. 128 tokens after a 12,404-token prompt: 11.1 / 11.8 -> 11.7 / 12.5 tok/s (two runs), cards
+  52 -> 49 ms per token. Same text as the old order on 2 of 3 test prompts, a different continuation at one
+  near-tie on the third, which is what the old order does against itself between two runs.
+- The 128-token test understates writing: the card's pool keeps adapting during a reply. Replies of 500 to 600
+  tokens, 196K context, development build with patch 12:
+
+| Case | Read | Write | Picks from the card pool | Processor / cards per token |
+|---|---|---|---|---|
+| Rewrite a 2,023-token file with one rename | 140 tok/s | **17.8 tok/s** | 68.8% | 21.9 / 36.6 ms |
+| Rewrite the start of a 19,735-token file | 198 | **17.7** | 69.3% | 21.9 / 36.9 ms |
+| New code after a 12,404-token prompt (512 tokens) | 210 | **15.1** | 60.5% | 27.3 / 42.1 ms |
+
+- Drafting does not pay in this engine. `--spec-type ngram-mod` (drafts copied from repeated context) on the
+  rewrite task: 17.6 -> 5.8 tok/s (1,798 tokens drafted, 180 accepted; a failed check of 48 to 64 tokens costs
+  about half a second). With simulated acceptance of 3 and 6 tokens (`--spec-synth-len`): 6.0 and 4.8 tok/s.
+- Not finished: a test of faster pool adaptation (every 2 tokens / shorter memory) was interrupted. The daily
+  build does not have patch 12 yet (it is in `build-dev` and committed on the server's branch).
