@@ -12,8 +12,12 @@ Log of the downloads: `Inkling-2-Mini-Heretic-UD-Q4_K_M.gguf` done 28 Nov 22:26,
 down cleanly at 23:30 and came back at 23:46, which stopped all queue scripts (they are plain background jobs and do
 not start again by themselves). Restarted 29 Nov 03:07 in order (uncensored, then DeepSeek Coder, then DeepSeek Q2_K);
 the Flash-Next part resumed from 41.6 GB. Since then every download is restarted, resuming, when it is slower than
-100 KB/s for 2 minutes (`--speed-limit 100000 --speed-time 120`). After a server restart, start them again in that
-order: `setsid -f nohup /ai/models/<name>.sh >> /ai/models/<name>.log 2>&1 < /dev/null`.
+100 KB/s for 2 minutes (`--speed-limit 100000 --speed-time 120`). **Since 29 Nov 08:38 they also start again by
+themselves after a server restart:** `model-downloads.service` (copy in `server/model-downloads.service`, user's OK)
+runs `/ai/models/downloads-at-boot.sh` (copy in `server/downloads-at-boot.sh`), which runs every queue whose log has no
+ALLDONE line yet, in order, and does nothing if a queue is already running. The Q2_K download was moved under the
+service at 08:38 (it resumed from 21.3 GB); `systemctl stop model-downloads` stops it, `systemctl start
+model-downloads` resumes it, `journalctl -u model-downloads` shows what the service did.
 `Qwen3.8-Flash-Next-Uncensored-IQ4_XS/` (3 parts, 85.3 GB) done 29 Nov 04:06, all checksums OK.
 `DeepSeek-V4.1-Flash-1017-Uncensored-Coder-IQ2_XXS/` (5 parts + Engram lookup table, 182.7 GB) done 29 Nov 08:08, all
 6 checksums OK, Engram linked as part 6. The DeepSeek Q2_K download started 08:09 (about 12.5 MB/s, expected done

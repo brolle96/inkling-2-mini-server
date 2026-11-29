@@ -1,0 +1,28 @@
+# Starts the unfinished model downloads again at every start of the AI server.
+# Installed on the server as /etc/systemd/system/model-downloads.service; runs /ai/models/downloads-at-boot.sh
+# (copy in server/downloads-at-boot.sh), which runs each queue-*.sh whose log has no ALLDONE line yet, in order.
+#
+#   systemctl status model-downloads     is it running, and what did it print
+#   journalctl -u model-downloads        everything it printed (each queue also writes /ai/models/queue-*.log)
+#   systemctl stop model-downloads       stop the downloads now (they resume at the next start or systemctl start)
+#   systemctl start model-downloads      resume them now
+#   systemctl disable model-downloads    do not start them at boot any more
+#
+# The script is started through bash so that it also runs with SELinux enforcing (same as ai-perf-mode.service).
+# Low processor and disk priority, so tests running at the same time are not disturbed.
+
+[Unit]
+Description=Resume unfinished AI model downloads
+RequiresMountsFor=/ai/models
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/bash /ai/models/downloads-at-boot.sh
+Nice=19
+IOSchedulingClass=idle
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

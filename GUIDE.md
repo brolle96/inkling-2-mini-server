@@ -393,7 +393,11 @@ a chat answer wrote at 64.6 tok/s, and a tool call was returned correctly.
 **State of the machine when we stopped:**
 
 - Full-performance mode is on, and a boot service switches it on at every start (`ai-perf-mode.service`). The service
-  works when started by hand. **Not yet tested: a real restart of the computer.**
+  works when started by hand, and it came on by itself at the real restart of 2026-11-28 23:46
+  (`journalctl -b -u ai-perf-mode`).
+- Unfinished model downloads start again by themselves at every start (`model-downloads.service`, added 2026-11-29
+  with the owner's OK; it runs `/ai/models/downloads-at-boot.sh`, which runs each `queue-*.sh` whose log has no
+  ALLDONE line yet). `systemctl status model-downloads`, `journalctl -u model-downloads`.
 - The test server (port 9941) is stopped. The daily server (`run-server`, port 9931) was not running; the owner
   starts it by hand. It still uses the stock build and the old presets (Inkling there writes at ~14 tok/s).
 - At the owner's request the optimized build was started with `/ai/models/inkling-196k start` on port 9931 on the
@@ -422,7 +426,8 @@ a chat answer wrote at 64.6 tok/s, and a tool call was returned correctly.
    a preset. `LLAMA_LAYER_DEVICES` is an environment variable, and the router gives all presets the same
    environment, so it either needs to become a command-line flag or Inkling needs its own start script. The owner
    wants switchable presets: context size, draft model on or off.
-2. **Restart the computer once** and check `systemctl status ai-perf-mode` and `perf-mode status`.
+2. ~~**Restart the computer once** and check `systemctl status ai-perf-mode` and `perf-mode status`.~~ Done: the
+   restart of 2026-11-28 23:46 switched it on by itself.
 3. **Measure the best layout further:** context almost full (the old layout gave 200 read / 34.9 write with 189,865
    tokens loaded); 262K context; the draft model on the 1.9 GB that is now free on the NVIDIA card.
 4. **More speed on Vulkan.** One written token on the AMD card alone is 13.5 ms: expert matmuls 4.2 ms (they reach
@@ -459,7 +464,7 @@ card (60.4); layers 18–21 only on the NVIDIA card (AMD card overflows); `power
 | Goal | Custom software for this machine for maximum speed. Realistic target on the RX 6950 XT: ~90–115 write, ~1,800–2,200 read (analysis, not yet reached). |
 | Baseline rule | Inkling 2 Mini is the minimum coding quality. Weaker models and 3-bit Inkling files are out. |
 | Qwen3.8-Flash-Next | Downloaded to `/ai/models/Qwen3.8-Flash-Next-UD-IQ3_XXS/` (83.6 GB, 4 parts, all SHA-256 checksums verified 2026-11-28). Not loaded yet. Research done 2026-11-28, see `docs/qwen3.8-flash-next-research.md`: coding quality of the 3-bit file is uncertain, expect 12–24 tok/s writing with stock llama.cpp, always start it with `--load-mode mmap -lzm on`. |
-| DeepSeek V4.1 Flash 1017 | Normal version skipped (smallest file 233 GB, expected 2–4 tok/s). **Uncensored Coder build downloaded 2026-11-29 08:08, checksums OK** (`Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-GGUF`, 72.1 GB + 110.6 GB lookup table, half the experts kept for code) in `/ai/models/DeepSeek-V4.1-Flash-1017-Uncensored-Coder-IQ2_XXS/` (lookup table linked as part 6). Not tested yet. 4-bit uncensored options (445–501 GB) and two near options (AtomicChat Q2_K 335 GB, runs on mainline, **downloading since 29 Nov 08:09, done around 15:40** by `/ai/models/queue-deepseek-q2k.sh` into `DeepSeek-V4.1-Flash-1017-Uncensored-Q2_K/`, log `queue-deepseek-q2k.log`; pqhaz Heretic Q6_K 457 GB, needs a fork): `docs/uncensored-models.md`. TokenWing v0.2.0 cannot load `deepseek41` files. |
+| DeepSeek V4.1 Flash 1017 | Normal version skipped (smallest file 233 GB, expected 2–4 tok/s). **Uncensored Coder build downloaded 2026-11-29 08:08, checksums OK** (`Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-GGUF`, 72.1 GB + 110.6 GB lookup table, half the experts kept for code) in `/ai/models/DeepSeek-V4.1-Flash-1017-Uncensored-Coder-IQ2_XXS/` (lookup table linked as part 6). Not tested yet. 4-bit uncensored options (445–501 GB) and two near options (AtomicChat Q2_K 335 GB, runs on mainline, **downloading since 29 Nov 08:09, done around 15:40**, run by `model-downloads.service` since 08:38, by `/ai/models/queue-deepseek-q2k.sh` into `DeepSeek-V4.1-Flash-1017-Uncensored-Q2_K/`, log `queue-deepseek-q2k.log`; pqhaz Heretic Q6_K 457 GB, needs a fork): `docs/uncensored-models.md`. TokenWing v0.2.0 cannot load `deepseek41` files. |
 | Uncensored versions | Researched 2026-11-28: `docs/uncensored-models.md` in the project. **Downloading** (queued 21:30 by `/ai/models/queue-uncensored.sh`, log `/ai/models/queue-uncensored.log`; it waits for `fetch-q4.sh`, then fetches and checks `Inkling-2-Mini-Heretic-UD-Q4_K_M.gguf` and `Qwen3.8-Flash-Next-Uncensored-IQ4_XS/`). **Both downloaded, checksums OK** (Inkling 28 Nov 22:26, Flash-Next 29 Nov 04:06). Not tested yet. Best fits: Inkling `JoaoZaokk/Inkling-2-Mini-Heretic-GGUF` UD-Q4_K_M (16.6 GB), Qwen3.8-Flash-Next `AtomicChat/Qwen3.8-Flash-Next-Uncensored-GGUF` IQ4_XS (85.3 GB), Qwen3.8-27B `0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF` Q4_K_M (16.5 GB). DeepSeek uncensored: 233 GB and up, skipped. |
 
 ### 6.2 Why Inkling 2 Mini was slow
@@ -566,7 +571,7 @@ What it sets, and what each part is worth (measured, `bench/results.md`):
 
 **It is switched on at every start of the server** by the boot service `ai-perf-mode.service`
 (`/etc/systemd/system/`, a copy is in the project folder under `server/`), enabled 2026-11-28 with the owner's OK.
-Tested 2026-11-28 by starting it by hand: it works with SELinux enforcing. A real restart of the computer has not been tried yet; if the card drivers are not ready at boot it tries again every 5 s.
+Tested 2026-11-28 by starting it by hand: it works with SELinux enforcing. The real restart of 2026-11-28 23:46 switched it on by itself 15 s after boot; if the card drivers are not ready at boot it tries again every 5 s.
 
 ```bash
 systemctl status ai-perf-mode
