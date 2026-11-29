@@ -1,0 +1,558 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index ef227d4..33e9156 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -661,6 +661,18 @@ llama_context::llama_context(
+                 sched_reserve();
+             }
+             ms->vx_report(gdev);
++            {   // MOE_COPROC=<device>: a second card as a co-processor for hot experts in reply tokens (llama-moe-stream.cpp)
++                std::vector<float> cp_lim((size_t) model.hparams.n_layer(), 0.0f);
++                for (size_t cil = 0; cil < cp_lim.size(); cil++) {
++                    cp_lim[cil] = model.hparams.swiglu_clamp_exp[cil];
++                }
++                const bool cp_clamp_arch = model.arch == LLM_ARCH_MAPLE || model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41 ||
++                                           (model.arch == LLM_ARCH_DFLASH && model.hparams.dsv4_hc_mult > 0) || model.arch == LLM_ARCH_HY_V4;
++                if (ms->cp_setup(cp_clamp_arch, cp_lim)) {
++                    sched_need_reserve = true;
++                    sched_reserve();
++                }
++            }
+             llama_memory_note_alloc_failure(false);   // (the pool sizing's trial reserves fail on purpose; they are not the context's failure)
+             // The whole-layer fit leaves the pool's GPU's --moe-stream-vram-free to the pool. When the pool could not keep it (whole layers
+             // took too much) and that GPU holds a whole layer, this context fails as a device allocation does: common loads the model again
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 6dba299..cee0832 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2911,6 +2911,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     // x_c = a chunk of the expert input ([n_embd, nt] rows of the call) with its ids / weights views - the same chain on
+     // the chunk only (the plain path: the whole ubatch)
+     bool ca_mark_wave = true;   // a layer-major wave marks only its last chunk (below)
++    // MOE_COPROC (a second card as a co-processor for hot experts, llama_moe_stream::cp_setup): the launch op of this layer's
++    // one-token graph, built right after the remap op; build_expert_wave joins the card's pairs into the host's ffn_moe_down
++    ggml_tensor * cp_launch = nullptr;
++
+     const auto build_expert_wave = [&](ggml_tensor * ids_gemm, ggml_tensor * weights, int wave = 0, ggml_tensor * x_c = nullptr) -> ggml_tensor * {
+         ggml_tensor * cur = x_c ? x_c : cur_in;
+         const int64_t nt  = x_c ? x_c->ne[1] : n_tokens;
+@@ -3134,6 +3138,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+             mark_zero_tail(cur_gate_mm, gate_w);
+         }
+         cb(experts, "ffn_moe_down", il);
++        if (cp_launch != nullptr && wave == 0 && nt == 1 && x_c == nullptr) {   // MOE_COPROC: the second card's pairs into their (zero) columns
++            experts = ggml_map_custom2_inplace(ctx0, experts, cp_launch, llama_moe_stream::cp_join_op, 1, mstream->cp_ud(il));
++            cb(experts, "ffn_moe_down_joined", il);
++        }
+         if (amax_src1.scale_s) {
+             experts = ggml_mul(ctx0, experts, amax_src1.scale_s);
+         }
+@@ -4085,6 +4093,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+ 
+                 cb(ids_gemm, "ffn_moe_topk_stream", il);
+ 
++                // MOE_COPROC: after the remap op, before the host's expert matmuls - the second card starts on its pairs
++                if (w == 0 && n_waves == 1 && n_tokens == 1 && lm_phase == 0 && mstream->cp_ud(il) != nullptr) {
++                    cp_launch = ggml_map_custom3(ctx0, ids_cont, cur_in, ids_gemm, llama_moe_stream::cp_launch_op, 1, mstream->cp_ud(il));
++                    cb(cp_launch, "ffn_moe_coproc_launch", il);
++                    ggml_build_forward_expand(gf, cp_launch);
++                }
++
+                 // The VRAM expert pool's device pass, once per layer (wave 0). Its ids op is a CPU op and is expanded
+                 // right after the host ids op (then both ids ops and the host matmuls are one CPU region and
+                 // the device chain joins the CUDA region that already runs this layer's weighting, aggregation and shared
+diff --git a/src/llama-moe-stream.cpp b/src/llama-moe-stream.cpp
+index 49d82a8..41d6408 100644
+--- a/src/llama-moe-stream.cpp
++++ b/src/llama-moe-stream.cpp
+@@ -13296,7 +13296,7 @@ void llama_moe_stream::remap_finish(llama_moe_stream_layer & sl, const int32_t *
+ 
+             // A VRAM-held expert must never have a RAM slot - the transfer code read something it never should, and
+             // the pair would be computed twice if the host used it (here the host gives it a zero slice regardless)
+-            if (p1.slot_check && vx && s >= 0 && !psplit_holds(sl.il, e) && !vx_keep_ram) {   // (an expert held by the prompt split keeps its RAM copy; with vx_keep_ram so does every VRAM-held expert)
++            if (p1.slot_check && vx && s >= 0 && !psplit_holds(sl.il, e) && !vx_keep_ram && !sl.cp_held(e)) {   // (a co-processor expert keeps its RAM copy for the prompt paths)   // (an expert held by the prompt split keeps its RAM copy; with vx_keep_ram so does every VRAM-held expert)
+                 moe_stream_fail("slot check: layer %d, token %lld of %lld (%s): expert %d is held by the VRAM expert pool but "
+                         "also has RAM slot %d (it must never be read)", sl.il, (long long) t, (long long) n_tok,
+                         decode_phase ? "decode" : "prompt", e, s);
+@@ -14493,6 +14493,7 @@ void llama_moe_stream_remap_b1(ggml_tensor * dst, const ggml_tensor * a, const g
+ }
+ 
+ void llama_moe_stream::print_stats() const {
++    cp_print();
+     ck_drain();   // TEST ONLY: the read-back's steps of this call checked before anything is printed
+     std::lock_guard<std::mutex> lock(mtx);
+ 
+@@ -17035,9 +17036,9 @@ void llama_moe_stream::vf_tick() {
+                 const uint64_t key = vf_key(sl, e);   // the prompt-end weights in the end fill's tick
+                 if (sl.vx_slot[e] >= 0) {
+                     if (vf_place_il[gi][sl.vx_slot[e]] >= 0) {   // not a place already reserved (OLD_ORDER keeps the leaving held)
+-                        cold.push_back({ key, il, (int32_t) e });
++                        cold.push_back({ cp_tier_top && sl.cp_has((int32_t) e) ? (uint64_t) 0 : key, il, (int32_t) e });   // (MOE_COPROC_TIER=top: the co-processor's experts leave first)
+                     }
+-                } else if (!sl.vf_in[e] && (vf_rank_pe ? (key >> 32) > 0 : sl.vf_recent[e] > 0)) {
++                } else if (!sl.vf_in[e] && !sl.cp_has((int32_t) e) && (vf_rank_pe ? (key >> 32) > 0 : sl.vf_recent[e] > 0)) {   // (never an expert the co-processor holds)
+                     hot.push_back({ key, il, (int32_t) e });
+                 }
+             }
+@@ -17287,7 +17288,12 @@ void llama_moe_stream::vf_cb_take(vf_job_t & j) {
+         n_keep_ram_skip_cb += 1;   // it kept its RAM copy - nothing to copy back
+         return;
+     }
+-    GGML_ASSERT(B.expert_slot[e] < 0 && !B.vx_held(e) && "VRAM follow copy-back: the leaving expert is neither held nor in RAM");
++    if (B.cp_has(e) && B.expert_slot[e] >= 0) {
++        return;   // MOE_COPROC: an expert of the co-processor that kept its RAM copy (the prompt paths use it) - nothing to copy back
++    }
++    // (the VRAM pool only: an expert that the co-processor holds too counts as held in a decode call, vx_held, and still gets
++    // its RAM copy here when it leaves the pool)
++    GGML_ASSERT(B.expert_slot[e] < 0 && !(B.vx_slot[e] >= 0) && "VRAM follow copy-back: the leaving expert is neither held nor in RAM");
+     const int32_t mark_cap = std::max<int32_t>(0, (int32_t) B.share - 2*(int32_t) n_expert_used);   // B's own share
+     if (B.vf_n_marks + B.vf_n_cb >= mark_cap) {
+         vf_cb_skip_cap += 1;
+@@ -19713,7 +19719,7 @@ void llama_moe_stream::vf_fill_rank(size_t gi, size_t want, std::vector<vf_cand_
+         const auto & sl = *layers[il];
+         const std::vector<int16_t> * rk = (size_t) il < vx_rank_of.size() && !vx_rank_of[il].empty() ? &vx_rank_of[il] : nullptr;
+         for (uint32_t e = 0; e < n_expert_total; e++) {
+-            if (sl.vx_slot[e] >= 0 || sl.vf_in[e]) {
++            if (sl.vx_slot[e] >= 0 || sl.vf_in[e] || sl.cp_has((int32_t) e)) {
+                 continue;
+             }
+             const int32_t rank = rk ? (int32_t) (*rk)[e] : -1;
+@@ -24547,3 +24553,392 @@ void llama_moe_stream::np_print() const {
+     fprintf(stderr, "llama_moe_stream: non-pool memory: planned %.1f MiB (+ the weights in RAM %.1f); measured in replies, peak over %lld samples: %.1f MiB = KV in RAM %.1f + host compute "
+             "buffers %.1f + the rest %.1f; slots switched off at the start %u\n", np_planned/M, np_known/M, (long long) np_n, np_peak/M, np_kv/M, np_compute/M, np_rest/M, np_off);
+ }
++
++// =====================================================================================================================
++// A second card as a CO-PROCESSOR for hot experts (MOE_COPROC=<device name>, e.g. CUDA0) - our addition, 2026-11-29.
++//
++// Why: in a reply token every streamed layer runs as  [pool GPU: attention, router]  ->  [CPU: the routed experts that
++// are in RAM  ||  pool GPU: the experts of its VRAM pool, the shared expert]. On DeepSeek V4.1 Flash the CPU part is the
++// long one (0.57 ms per layer against 0.26 ms of the pool GPU's part), and a second, smaller card that could only hold a
++// few whole layers sits idle for all the others. Here that card holds a fixed set of often-used experts of EVERY streamed
++// layer and computes the ones a token picks while the CPU and the pool GPU do theirs.
++//
++// How: the card is driven from inside the CPU split, so the scheduler's graph keeps its shape.
++//   - cp_setup (after the VRAM pool is made): per streamed layer one gate|up tensor and one down tensor on the card with
++//     the layer's next N experts of the ranking that the VRAM pool does not hold, filled from the model file, k zero slices
++//     behind them; a four-node graph per layer (the same chain as the pool's device pass: mul_mat_id, swiglu, mul_mat_id).
++//   - In a one-token decode call these experts count as held (vx_held): the remap op gives their pairs a zero slice, they
++//     get no read and no guess. In every other call they are ordinary experts (the prompt paths know nothing of this card).
++//   - op "launch" (CPU, right after the remap op): the picks this card holds and the pool does not -> the layer's input and
++//     the ids go to the card, its graph is enqueued, the op returns.
++//   - op "join" (CPU, on the host's ffn_moe_down, in place): waits for the card, copies its columns over the zero columns of
++//     its pairs. The weighting and the sum stay where they were, so a pair's place in the sum does not depend on who made it.
++// The values of a pair come from this card's matmul kernels instead of the CPU's - the same kind of difference as between a
++// pair of the VRAM pool and a pair of the RAM pool today.
++// MOE_COPROC_N caps the experts per layer, MOE_COPROC_KEEP_MIB (default 300) is left free on the card.
++struct llama_moe_stream::cp_state {
++    // layers with the same expert format share one gate|up tensor and one down tensor (as the VRAM pool's groups do), so the
++    // k zero slices exist once per format and not once per layer
++    struct group_t {
++        ggml_type tg = GGML_TYPE_F32, td = GGML_TYPE_F32;
++        int64_t   g0 = 0, g1 = 0, d0 = 0, d1 = 0;
++        size_t    nb_g = 0, nb_d = 0;
++        int32_t   n_places = 0;    // of all its layers
++        int32_t   z0 = 0;          // the first zero slice (= n_places)
++        ggml_tensor * gu = nullptr, * dn = nullptr;
++    };
++    std::vector<group_t> G;
++    struct layer_t {
++        llama_moe_stream * mgr = nullptr;
++        int32_t il       = -1;
++        int32_t group    = -1;
++        int32_t n_places = 0;      // experts of this layer held
++        int32_t z0       = 0;      // its group's first zero slice
++        int32_t k        = 0;
++        int64_t n_embd   = 0;
++        ggml_tensor * gu = nullptr, * dn = nullptr;   // the group's tensors
++        ggml_context * ctx_g = nullptr;
++        ggml_cgraph  * gf    = nullptr;
++        ggml_gallocr_t ga    = nullptr;
++        ggml_tensor * x = nullptr, * ids = nullptr, * out = nullptr;
++        bool                 launched = false;   // this call's graph is enqueued
++        std::vector<int32_t> ids2;               // [k] the card's places of this call's pairs
++        std::vector<uint8_t> served;             // [k]
++        std::vector<float>   back;               // [n_embd*k] (used when the card gives no page-locked memory)
++        float *              back_p = nullptr;   // where the card's result lands: page-locked memory of the card's driver, or back
++    };
++    ggml_backend_buffer_t buf_host = nullptr;    // the page-locked memory of all layers' results
++    ggml_backend_dev_t    dev   = nullptr;
++    ggml_backend_t        be    = nullptr;
++    ggml_context        * ctx_w = nullptr;
++    ggml_backend_buffer_t buf_w = nullptr;
++    std::vector<std::unique_ptr<layer_t>> L;   // by model layer, null = no co-processor data
++    int32_t n_per_layer = 0;
++    int64_t n_pairs = 0, n_launch = 0, n_calls = 0, t_wait_us = 0, t_launch_us = 0;
++};
++
++bool llama_moe_stream::cp_setup(bool swiglu_clamp_arch, const std::vector<float> & clamp_limit) {
++    const char * name = getenv("MOE_COPROC");
++    if (name == nullptr || *name == 0 || cp != nullptr) {
++        return false;
++    }
++    ggml_backend_dev_t dev = ggml_backend_dev_by_name(name);
++    if (dev == nullptr) {
++        fprintf(stderr, "llama_moe_stream: MOE_COPROC=%s: no such device - no co-processor\n", name);
++        return false;
++    }
++    if (dev == pool_dev) {
++        fprintf(stderr, "llama_moe_stream: MOE_COPROC=%s is the VRAM pool's own card - no co-processor\n", name);
++        return false;
++    }
++    if (il_of_moe.empty() || sidecar_layout != "plain" || n_repacked_blocks > 0) {
++        fprintf(stderr, "llama_moe_stream: MOE_COPROC: needs streamed layers in the plain layout and the GPU router producer - no co-processor\n");
++        return false;
++    }
++    const int64_t t0 = ggml_time_us();
++    const int32_t k  = (int32_t) n_expert_used;
++
++    // what one expert of each layer takes, and which layers can be served (a gated SiLU MoE with separate gate and up, as the pool)
++    struct want_t { int32_t il; size_t nb_g, nb_d; int32_t group; };
++    std::vector<want_t> want;
++    std::vector<cp_state::group_t> groups;
++    size_t sum_per = 0;
++    for (const int32_t il : il_of_moe) {
++        const llama_moe_stream_layer & sl = *layers[il];
++        if (sl.weights.size() != 3 || sl.weights[0].pool == nullptr || sl.weights[2].pool == nullptr || sl.repacked ||
++                sl.weights[0].size != sl.weights[1].size || sl.weights[0].pool->type != sl.weights[1].pool->type ||
++                sl.weights[0].plugin_repack || sl.weights[2].plugin_repack) {
++            continue;
++        }
++        const float lim = (size_t) il < clamp_limit.size() ? clamp_limit[(size_t) il] : 0.0f;
++        if (lim > 1e-6f && !swiglu_clamp_arch) {
++            continue;   // (the pool's device pass has a third form for these; not built here)
++        }
++        const ggml_tensor * pg = sl.weights[0].pool;
++        const ggml_tensor * pd = sl.weights[2].pool;
++        int32_t gi = -1;
++        for (size_t g = 0; g < groups.size(); g++) {
++            const auto & Gq = groups[g];
++            if (Gq.tg == pg->type && Gq.td == pd->type && Gq.g0 == pg->ne[0] && Gq.g1 == pg->ne[1] && Gq.d0 == pd->ne[0] && Gq.d1 == pd->ne[1]) {
++                gi = (int32_t) g;
++                break;
++            }
++        }
++        if (gi < 0) {
++            cp_state::group_t Gn;
++            Gn.tg = pg->type; Gn.td = pd->type; Gn.g0 = pg->ne[0]; Gn.g1 = pg->ne[1]; Gn.d0 = pd->ne[0]; Gn.d1 = pd->ne[1];
++            Gn.nb_g = sl.weights[0].size; Gn.nb_d = sl.weights[2].size;
++            groups.push_back(Gn);
++            gi = (int32_t) groups.size() - 1;
++        }
++        want.push_back({ il, sl.weights[0].size, sl.weights[2].size, gi });
++        sum_per += 2*sl.weights[0].size + sl.weights[2].size;
++    }
++    if (want.empty()) {
++        fprintf(stderr, "llama_moe_stream: MOE_COPROC: no layer with a device pass - no co-processor\n");
++        return false;
++    }
++    size_t free_b = 0, total_b = 0;
++    ggml_backend_dev_memory(dev, &free_b, &total_b);
++    const size_t keep = (size_t) (getenv("MOE_COPROC_KEEP_MIB") ? std::max(0, atoi(getenv("MOE_COPROC_KEEP_MIB"))) : 300) << 20;
++    size_t fixed = want.size()*(size_t) (2 << 20);   // the graphs' buffers
++    for (const auto & Gq : groups) {
++        fixed += (size_t) (k + 1)*(2*Gq.nb_g + Gq.nb_d);   // a group's zero slices and one pad place
++    }
++    int64_t N = free_b > keep + fixed ? (int64_t) ((free_b - keep - fixed)/sum_per) : 0;
++    if (getenv("MOE_COPROC_N") && atoi(getenv("MOE_COPROC_N")) > 0) {
++        N = std::min<int64_t>(N, atoi(getenv("MOE_COPROC_N")));
++    }
++    N = std::min<int64_t>(N, (int64_t) n_expert_total);
++    if (N < 1) {
++        fprintf(stderr, "llama_moe_stream: MOE_COPROC=%s: %.0f MiB free, %.0f MiB needed for one expert per layer with its zero slices - "
++                "no co-processor\n", name, free_b/1048576.0, (keep + fixed + sum_per)/1048576.0);
++        return false;
++    }
++
++    cp = new cp_state;
++    cp->dev = dev;
++    cp->be  = ggml_backend_dev_init(dev, nullptr);
++    if (cp->be == nullptr) {
++        fprintf(stderr, "llama_moe_stream: MOE_COPROC=%s: the backend did not start - no co-processor\n", name);
++        delete cp; cp = nullptr;
++        return false;
++    }
++    cp->n_per_layer = (int32_t) N;
++    cp->L.resize(layers.size());
++    {
++        ggml_init_params ip = { ggml_tensor_overhead()*(2*groups.size() + 8), nullptr, true };
++        cp->ctx_w = ggml_init(ip);
++    }
++    // every layer takes N places of its group (a layer with fewer free experts leaves some of them unused)
++    std::vector<int32_t> next_place(groups.size(), 0);
++    for (const want_t & w : want) {
++        groups[(size_t) w.group].n_places += (int32_t) N;
++    }
++    for (size_t g = 0; g < groups.size(); g++) {
++        auto & Gq = groups[g];
++        Gq.z0 = Gq.n_places;
++        Gq.gu = ggml_new_tensor_3d(cp->ctx_w, Gq.tg, Gq.g0, 2*Gq.g1, Gq.n_places + k + 1);
++        Gq.dn = ggml_new_tensor_3d(cp->ctx_w, Gq.td, Gq.d0, Gq.d1,   Gq.n_places + k + 1);
++        ggml_format_name(Gq.gu, "coproc.gate_up.g%zu", g);
++        ggml_format_name(Gq.dn, "coproc.down.g%zu", g);
++    }
++    for (const want_t & w : want) {
++        const auto & Gq = groups[(size_t) w.group];
++        auto L = std::make_unique<cp_state::layer_t>();
++        L->mgr = this; L->il = w.il; L->group = w.group; L->n_places = (int32_t) N; L->z0 = Gq.z0; L->k = k;
++        L->n_embd = Gq.g0;
++        L->gu = Gq.gu;
++        L->dn = Gq.dn;
++        L->ids2.assign((size_t) k, 0);
++        L->served.assign((size_t) k, 0);
++        L->back.assign((size_t) (Gq.d1*k), 0.0f);
++        cp->L[(size_t) w.il] = std::move(L);
++    }
++    cp->buf_w = ggml_backend_alloc_ctx_tensors(cp->ctx_w, cp->be);
++    if (cp->buf_w == nullptr) {
++        fprintf(stderr, "llama_moe_stream: MOE_COPROC=%s: the card refused %lld experts per layer - no co-processor\n", name, (long long) N);
++        ggml_free(cp->ctx_w); ggml_backend_free(cp->be);
++        delete cp; cp = nullptr;
++        return false;
++    }
++
++    typedef bool (*reg_fn_t)(const void *, int);
++    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++    reg_fn_t zero_fn = reg ? (reg_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_zero_register") : nullptr;
++
++    // MOE_COPROC_TIER=top: the card takes the top of the ranking, whatever the VRAM pool holds. A pair is still computed once:
++    // while the pool holds an expert too, the pool serves it; its follower treats these experts as its coldest (vf_tick), so
++    // they leave the pool for the next experts of the text and the card serves them from then on
++    const bool tier_top = getenv("MOE_COPROC_TIER") && strcmp(getenv("MOE_COPROC_TIER"), "top") == 0;
++    aligned_buf stage_buf;
++    int64_t n_filled = 0, n_zero_reg = 0;
++    std::vector<uint8_t> taken;
++    for (const want_t & w : want) {
++        llama_moe_stream_layer & sl = *layers[w.il];
++        cp_state::layer_t & L = *cp->L[(size_t) w.il];
++        uint8_t * stage = moe_stream_scratch(stage_buf, sl.block_bytes);
++        // the layer's ranking first (the whole list file), then the id order; the VRAM pool's experts are skipped
++        std::vector<int32_t> order;
++        taken.assign(sl.n_expert, 0);
++        const auto it = vx_rank_lists.find(w.il);
++        if (it != vx_rank_lists.end()) {
++            for (const int32_t e : it->second) {
++                if (e >= 0 && (uint32_t) e < sl.n_expert && !taken[(size_t) e]) { taken[(size_t) e] = 1; order.push_back(e); }
++            }
++        }
++        for (uint32_t e = 0; e < sl.n_expert; e++) {
++            if (!taken[e]) { order.push_back((int32_t) e); }
++        }
++        sl.cp_slot.assign(sl.n_expert, -1);
++        const int32_t base = next_place[(size_t) w.group];
++        next_place[(size_t) w.group] += L.n_places;
++        int32_t place = base;
++        for (const int32_t e : order) {
++            if (place >= base + L.n_places) {
++                break;
++            }
++            if (!tier_top && !sl.vx_slot.empty() && sl.vx_slot[(size_t) e] >= 0) {
++                continue;   // (the default: the experts right after the VRAM pool's in the ranking)
++            }
++            ssize_t r;
++            do {
++                r = moe_stream_pread_block(file.file_id(), sl, e, stage);
++            } while (r < 0 && errno == EINTR);
++            if (r != (ssize_t) sl.block_bytes) {
++                moe_stream_fail("MOE_COPROC: reading expert %d of layer %d from the model file failed (%s)", e, sl.il,
++                        r < 0 ? strerror(errno) : "short read");
++            }
++            ggml_backend_tensor_set(L.gu, stage + sl.weights[0].offs, (size_t) place*2*w.nb_g,          w.nb_g);
++            ggml_backend_tensor_set(L.gu, stage + sl.weights[1].offs, (size_t) place*2*w.nb_g + w.nb_g, w.nb_g);
++            ggml_backend_tensor_set(L.dn, stage + sl.weights[2].offs, (size_t) place*w.nb_d,            w.nb_d);
++            sl.cp_slot[(size_t) e] = place++;
++            n_filled++;
++        }
++        if (place < base + L.n_places) {   // a layer with fewer free experts than N: its unused places hold zeros
++            ggml_backend_tensor_memset(L.gu, 0, (size_t) place*2*w.nb_g, (size_t) (base + L.n_places - place)*2*w.nb_g);
++            ggml_backend_tensor_memset(L.dn, 0, (size_t) place*w.nb_d,   (size_t) (base + L.n_places - place)*w.nb_d);
++        }
++        L.n_places = place - base;
++
++        // the layer's graph on the card: the same chain as the VRAM pool's device pass (llm_graph_context::build_moe_ffn, build_vram_chain)
++        {
++            ggml_init_params ip = { ggml_tensor_overhead()*16 + ggml_graph_overhead_custom(16, false), nullptr, true };
++            L.ctx_g = ggml_init(ip);
++        }
++        ggml_context * c = L.ctx_g;
++        L.x   = ggml_new_tensor_3d(c, GGML_TYPE_F32, L.n_embd, 1, 1);
++        L.ids = ggml_new_tensor_2d(c, GGML_TYPE_I32, k, 1);
++        ggml_set_input(L.x);
++        ggml_set_input(L.ids);
++        ggml_tensor * guo = ggml_mul_mat_id(c, L.gu, L.x, L.ids);   // [2*n_ff, k, 1]
++        const int64_t n_ff = guo->ne[0]/2;
++        ggml_tensor * g = ggml_view_3d(c, guo, n_ff, guo->ne[1], guo->ne[2], guo->nb[1], guo->nb[2], 0);
++        ggml_tensor * u = ggml_view_3d(c, guo, n_ff, guo->ne[1], guo->ne[2], guo->nb[1], guo->nb[2], n_ff*guo->nb[0]);
++        const float lim = (size_t) w.il < clamp_limit.size() ? clamp_limit[(size_t) w.il] : 0.0f;
++        ggml_tensor * act = lim > 1e-6f ? ggml_swiglu_clamp(c, g, u, lim) : ggml_swiglu_split(c, g, u);
++        L.out = ggml_mul_mat_id(c, L.dn, act, L.ids);               // [n_embd, k, 1]
++        ggml_set_output(L.out);
++        L.gf = ggml_new_graph_custom(c, 16, false);
++        ggml_build_forward_expand(L.gf, L.out);
++        L.ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cp->be));
++        if (!ggml_gallocr_alloc_graph(L.ga, L.gf)) {
++            moe_stream_fail("MOE_COPROC: layer %d: the card refused the graph's buffer", w.il);
++        }
++    }
++    for (const auto & Gq : groups) {   // the zero slices and the pad place behind them, once per group
++        ggml_backend_tensor_memset(Gq.gu, 0, (size_t) Gq.z0*2*Gq.nb_g, (size_t) (k + 1)*2*Gq.nb_g);
++        ggml_backend_tensor_memset(Gq.dn, 0, (size_t) Gq.z0*Gq.nb_d,   (size_t) (k + 1)*Gq.nb_d);
++        if (zero_fn != nullptr) {
++            n_zero_reg += zero_fn(Gq.gu->data, Gq.z0) ? 1 : 0;
++            n_zero_reg += zero_fn(Gq.dn->data, Gq.z0) ? 1 : 0;
++        }
++    }
++    cp->G = groups;
++    {   // the results come back through page-locked memory, so their copy can be queued behind the layer's graph
++        size_t total = 0;
++        for (const want_t & w : want) {
++            total += cp->L[(size_t) w.il]->back.size()*sizeof(float);
++        }
++        ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(dev);
++        cp->buf_host = hbt ? ggml_backend_buft_alloc_buffer(hbt, total) : nullptr;
++        float * base = cp->buf_host ? (float *) ggml_backend_buffer_get_base(cp->buf_host) : nullptr;
++        size_t  off  = 0;
++        for (const want_t & w : want) {
++            cp_state::layer_t & L = *cp->L[(size_t) w.il];
++            L.back_p = base ? base + off : L.back.data();
++            off += L.back.size();
++        }
++    }
++    cp_tier_top   = getenv("MOE_COPROC_TIER") && strcmp(getenv("MOE_COPROC_TIER"), "top") == 0;
++    cp_ready_flag = true;
++    graph_gen++;   // (one-token graphs carry the two ops from now on)
++    size_t free_a = 0;
++    ggml_backend_dev_memory(dev, &free_a, &total_b);
++    fprintf(stderr, "llama_moe_stream: co-processor %s (%s): %lld experts per layer x %zu streamed layers = %lld experts in %zu format group(s), "
++            "%.3f GiB, filled from the model file in %.2f s; free on the card %.0f -> %.0f MiB; zero slices %s (%lld of %zu tensors in the "
++            "skip table); they are held in one-token decode calls only\n",
++            ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), (long long) N, want.size(), (long long) n_filled, groups.size(),
++            (double) n_filled*((double) sum_per/(double) want.size())/1073741824.0, (ggml_time_us() - t0)/1e6,
++            free_b/1048576.0, free_a/1048576.0, zero_fn != nullptr && n_zero_reg == (int64_t) (2*groups.size()) ? "are skipped by the kernels" :
++            "are read where the skip table is full", (long long) n_zero_reg, 2*groups.size());
++    return true;
++}
++
++void * llama_moe_stream::cp_ud(int32_t il) const {
++    return cp != nullptr && cp_ready_flag && il >= 0 && (size_t) il < cp->L.size() ? (void *) cp->L[(size_t) il].get() : nullptr;
++}
++
++void llama_moe_stream::cp_print() const {
++    if (cp == nullptr || cp->n_calls == 0) {
++        return;
++    }
++    fprintf(stderr, "llama_moe_stream: co-processor: %lld layer calls, %lld with a pair for the card (%lld pairs); per such call the CPU "
++            "spent %.1f us starting it and waited %.1f us for it at the join\n", (long long) cp->n_calls, (long long) cp->n_launch,
++            (long long) cp->n_pairs, cp->n_launch ? (double) cp->t_launch_us/(double) cp->n_launch : 0.0,
++            cp->n_launch ? (double) cp->t_wait_us/(double) cp->n_launch : 0.0);
++}
++
++// a = the router's ids (the expert numbers), b = the layer's expert input, c = the remap op's result (order only)
++void llama_moe_stream::cp_launch_op(ggml_tensor * dst, const ggml_tensor * a, const ggml_tensor * b, const ggml_tensor * c,
++        int ith, int nth, void * userdata) {
++    (void) dst; (void) c; (void) nth;
++    if (ith != 0) {
++        return;
++    }
++    cp_state::layer_t & L = *(cp_state::layer_t *) userdata;
++    llama_moe_stream &   m = *L.mgr;
++    const llama_moe_stream_layer & sl = *m.layers[(size_t) L.il];
++    L.launched = false;
++    m.cp->n_calls++;
++    if (!sl.cp_on || ggml_nelements(a) != L.k || ggml_nelements(b) != L.n_embd || b->type != GGML_TYPE_F32) {
++        return;
++    }
++    const int64_t t0 = ggml_time_us();
++    const int32_t * ids = (const int32_t *) a->data;
++    int32_t n = 0;
++    for (int32_t j = 0; j < L.k; j++) {
++        const int32_t e = ids[j];
++        const bool    s = sl.cp_slot[(size_t) e] >= 0 && !(!sl.vx_slot.empty() && sl.vx_slot[(size_t) e] >= 0);   // (the VRAM pool first)
++        L.served[(size_t) j] = s ? 1 : 0;
++        L.ids2[(size_t) j]   = s ? sl.cp_slot[(size_t) e] : L.z0 + j;
++        n += s ? 1 : 0;
++    }
++    if (n == 0) {
++        return;
++    }
++    ggml_backend_tensor_set_async(m.cp->be, L.x,   b->data,       0, (size_t) L.n_embd*sizeof(float));
++    ggml_backend_tensor_set_async(m.cp->be, L.ids, L.ids2.data(), 0, (size_t) L.k*sizeof(int32_t));
++    ggml_backend_graph_compute_async(m.cp->be, L.gf);
++    ggml_backend_tensor_get_async(m.cp->be, L.out, L.back_p, 0, (size_t) L.n_embd*(size_t) L.k*sizeof(float));   // queued behind the graph
++    L.launched = true;
++    m.cp->n_launch++;
++    m.cp->n_pairs += n;
++    m.cp->t_launch_us += ggml_time_us() - t0;
++}
++
++// in place on a = the host's ffn_moe_down [n_embd, k, 1]; b = the launch op's result (order only)
++void llama_moe_stream::cp_join_op(ggml_tensor * dst, const ggml_tensor * a, const ggml_tensor * b, int ith, int nth, void * userdata) {
++    (void) a; (void) b; (void) nth;
++    if (ith != 0) {
++        return;
++    }
++    cp_state::layer_t & L = *(cp_state::layer_t *) userdata;
++    if (!L.launched) {
++        return;
++    }
++    llama_moe_stream & m = *L.mgr;
++    const int64_t t0 = ggml_time_us();
++    ggml_backend_synchronize(m.cp->be);
++    m.cp->t_wait_us += ggml_time_us() - t0;
++    float * o = (float *) dst->data;
++    for (int32_t j = 0; j < L.k; j++) {
++        if (L.served[(size_t) j]) {
++            memcpy(o + (size_t) j*(size_t) L.n_embd, L.back_p + (size_t) j*(size_t) L.n_embd, (size_t) L.n_embd*sizeof(float));
++        }
++    }
++    L.launched = false;
++    if (m.cp->n_launch % 20000 == 2000) {   // a sign of life: once early, then every 20,000 layer calls with a pair
++        m.cp_print();
++    }
++}
+diff --git a/src/llama-moe-stream.h b/src/llama-moe-stream.h
+index c640527..f631fe1 100644
+--- a/src/llama-moe-stream.h
++++ b/src/llama-moe-stream.h
+@@ -565,7 +565,14 @@ struct llama_moe_stream_layer {
+     int32_t               vx_fmt_li    = -1; // this layer's ordinal within its parent format group
+     bool                  vp_built = false;   // the last one-token graph built this layer's device pass in its launch
+     std::vector<int32_t>  vx_seen;    // remap scratch: the distinct VRAM-held experts of a call
+-    bool vx_held(int32_t e) const { return !vx_slot.empty() && vx_slot[e] >= 0; }
++    // MOE_COPROC (a second card as a co-processor, llama_moe_stream::cp_setup): cp_slot = the expert's place in this layer's
++    // tensors on that card, -1 = not there (empty = the feature is off); cp_on = this call is a one-token decode call, in which
++    // these experts count as held (set by set_decode before every batch). In every other call they are ordinary experts
++    std::vector<int32_t>  cp_slot;
++    bool                  cp_on = false;
++    bool cp_has(int32_t e)  const { return !cp_slot.empty() && cp_slot[e] >= 0; }
++    bool cp_held(int32_t e) const { return cp_on && cp_slot[e] >= 0; }
++    bool vx_held(int32_t e) const { return (!vx_slot.empty() && vx_slot[e] >= 0) || (cp_on && cp_slot[e] >= 0); }
+ 
+     // stats, one set per phase: prompt processing and decode, so that ms/token means the same
+     // thing on both sides of the phase change (the old single set divided the stall by all
+@@ -2129,6 +2136,7 @@ struct llama_moe_stream {
+         for (auto & slp : layers) {
+             if (slp) {
+                 slp->decode_phase = decode;
++                slp->cp_on        = cp_ready_flag && decode && n_tok == 1 && !slp->cp_slot.empty();   // MOE_COPROC
+             }
+         }
+         if (ctx != nullptr && ctx != ctx_last) {
+@@ -2860,6 +2868,17 @@ struct llama_moe_stream {
+     // GPU only). whole_dev[il]: the device that holds whole layer il's experts (--moe-stream-gpu-layers-device, else the layer's own device).
+     // router_dev_all[il]: the GPU that runs layer il's router (null: the CPU, or not known), set after the weights load
+     ggml_backend_dev_t              pool_dev     = nullptr;
++    // MOE_COPROC=<device>: a second card as a co-processor for hot experts in one-token decode calls (the last section of
++    // llama-moe-stream.cpp). cp_ud = the layer's record for the two graph ops, null = the layer has none
++    struct cp_state;
++    cp_state * cp            = nullptr;
++    bool       cp_ready_flag = false;
++    bool       cp_tier_top   = false;   // MOE_COPROC_TIER=top
++    bool   cp_setup(bool swiglu_clamp_arch, const std::vector<float> & clamp_limit);
++    void * cp_ud(int32_t il) const;
++    void   cp_print() const;
++    static void cp_launch_op(ggml_tensor * dst, const ggml_tensor * a, const ggml_tensor * b, const ggml_tensor * c, int ith, int nth, void * userdata);
++    static void cp_join_op(ggml_tensor * dst, const ggml_tensor * a, const ggml_tensor * b, int ith, int nth, void * userdata);
+     bool                            pool_dev_set = false;
+     std::vector<ggml_backend_dev_t> whole_dev;
+     std::vector<uint8_t>            whole_test_other;   // MOE_STREAM_TEST_WHOLE_OTHER_CARD (test only): counts as on another GPU for the drop

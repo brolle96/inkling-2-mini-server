@@ -1559,3 +1559,87 @@ window: 18.2 tok/s on a first run, 18.9 on later runs; the same text (checksum `
 from the processor to the card: copy call from ordinary memory 43.8 us, from page-locked memory 26.8 us, queued
 copy 26.9 us; a kernel that reads the page-locked memory itself 16.1 us with its wait, against 10.9 us for an
 empty kernel with its wait. So card kernels can read the processor's memory directly, about 5 us for 120 KB.
+
+## 2026-11-29 20:15 to 21:10, DeepSeek V4.1 Flash Coder: the second card as a co-processor (patch 16)
+
+Engine patches 15 (`GGML_TRACE_NODES`, time marks inside a card piece) and 16 (`MOE_COPROC=CUDA0`). Test build
+`build-dev`, 196K context, 12 threads, the 600-token rewrite test (`edit_probe.py`).
+
+The GTX 1660 held all experts of three layers (`CUDA0=0,1,2`). As a co-processor it holds 14 experts for each of
+the 40 layers instead (560 experts, 4.48 GiB, 8 format groups) and computes its share while the processor
+computes the rest. Start with `--moe-stream-gpu-layers 0` and `MOE_COPROC=CUDA0`.
+
+| Setup | Write, runs 1 / 2 / 3 |
+|---|---|
+| Patch 13, 1660 holds three whole layers | 18.2 / 18.9 |
+| Co-processor | 19.1 / 19.3 / 19.2 |
+| Co-processor, queued read-back | 19.1 / 19.4 / 19.6 (third run 49.9 ms per token) |
+
+The text is identical to the run without the co-processor (checksum `0c0cac8682`). The co-processor serves about
+7.5% of the picks; the wait at the join is 62 us. New code after a 12.4K prompt (first 256 tokens): 12.8 to 13.7
+tok/s. Reading: 148 to 174 tok/s on 2K prompts, 210 on 12.4K. Not in the daily build yet.
+
+## 2026-11-29 20:20 to 23:45, uncensored 4-bit Qwen3.8-Flash-Next (Abliterated UD-Q4_K_XL, 8-bit lookup table)
+
+Prepared by `server/prep-qwen38-abliterated-tokenwing.sh` (9 minutes): file 1 82.5 GB (all tensor bytes identical
+to the download), file 2 the 8-bit lookup table (a link to the table we already had). Runs in `build-dev` at
+196K with layers 5 and 6 whole on the GTX 1660 (7 does not fit), card pool 45 experts per layer, 283 slots per
+layer in system memory.
+
+**The engine's "window" feature must be off (`--moe-stream-window 0`)**, as for DeepSeek: with it on, a prompt
+of 15,000 tokens ends in a memory fault on the AMD card ("Memory access fault by GPU node-1 ... Page not
+present") and the server dies. With it off the same prompt reads at 403 tok/s. The daily Qwen script had it on.
+
+| Context of the prompt | Read | Write (400 to 600 tokens) | Per token: processor / cards / SSD wait / all |
+|---|---|---|---|
+| 2,400 | 155 to 186 | 16 to 20 on the short test, 22.6 on chat tasks | 13.3 / 32.8 / 9.1 / 52.0 ms |
+| 15,400 | 400 to 403 | 18.6 / 19.0 | 12.8 / 35.4 / 6.5 / 51.1 ms |
+| 50,600 | 504 | 14.6 / 14.7 | 12.7 / 44.6 / 12.4 / 66.2 ms |
+
+**Where a layer's card time goes** (timeline and marks, short context): a recurrent-attention layer's card piece
+takes 530 to 580 us, an ordinary-attention layer's 730 us. Up to the expert choice 320 us (490 us in the 12
+attention layers), then the card's window (shared expert, the prediction for the next layer, pool experts) 240
+us while the processor computes its experts in 160 to 300 us. One layer has about 100 graph steps on the card
+(57 launches after the engine's own merges) and reads 122 MiB of weights; at 2.4 us per launch and the card's
+memory speed that is 365 us, so the engine is within 1.5 times of what this step list can do. The dense 8-bit
+kernels alone are at memory speed (the 644 MiB output matrix: 534 MiB per ms, `PERF_MATVEC=4`, patch 18).
+
+- The co-processor (patch 16) gives nothing here: 22.7 tok/s on chat tasks, reading 10% slower. The AMD card,
+  not the processor, is the long pole for this model.
+- A 16-bit context cache at short context: 15.0 / 17.2 against 16.1 / 18.3 tok/s (the card pool shrinks from 45
+  to 28 experts per layer).
+- Copies inside a recorded launch list cost the same as a kernel (2.4 us; `launchbench4`), so they are not the
+  loss. A 3 MiB copy costs 15 us.
+
+**What grew with the context: the 12 attention layers scanned the whole cache for every written token.** The
+model picks 2,048 positions per layer and token (the "indexer"), but with an 8-bit cache the engine ran its
+"vector" attention kernel over every row with a mask: 98 us per layer at 2,400 tokens, 1,052 us at 50,600.
+
+Patch 17 gives that kernel a mode that works on the list of visible rows, and makes the list in parallel:
+
+| Qwen's attention call alone (24 heads, 2,048 visible rows, 8-bit cache), RX 6950 XT | 4,096 rows | 16,384 | 32,768 |
+|---|---|---|---|
+| Before (dense with a mask) | 79 us | 227 us | 436 us |
+| List of visible rows, one block makes the list | 41 us | 54 us | 71 us |
+| List of visible rows, list made in parallel (patch 17) | 41 us | 48 us | 50 us |
+
+Precision, against the processor's reference result (`TEST_PRINT_ERR=1`, the error measure the tests use, limit
+5e-4): the old kernel 1.5e-7 to 1.3e-6 on the 8-bit cases. A first version of the new mode was slightly worse
+(9e-7 to 1.5e-6) because the kernel sums in 16-bit floats on this card and the new mode puts more rows into one
+sum; it was not kept. The final version sums in 32-bit floats: **4e-9 to 8e-9, about 100 times closer to the
+reference than the old kernel** (4-bit cache: 4.6e-6 against 6.7e-6). All 4,064 attention tests pass on both
+cards.
+
+| Qwen 4-bit, writing | 15,400 tokens of context | 50,600 tokens |
+|---|---|---|
+| Before | 18.6 / 19.0 (600 tokens) | 14.6 / 14.7; cards 44.6 ms per token |
+| Patch 17 | 17.2 / 18.2 (400 tokens) | 16.2 / 16.8; cards 36.6 ms per token |
+
+In the layer at 50,600 tokens the attention step went from 1,052 to 128 us. What still grows with the context
+there: scoring the position groups (128 us against 67 at short context) and picking the best 512 groups (77
+against 35 us).
+
+A check on the whole model is not possible with this engine: the same request twice in one server gives
+log-probabilities that differ by up to 1.0 among the top five tokens, with the old kernel as with the new one
+(prompt of 10,000 tokens, 3 questions, 32 tokens each). So the kernel-level numbers above are the precision
+evidence.

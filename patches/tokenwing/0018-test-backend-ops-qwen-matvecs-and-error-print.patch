@@ -1,0 +1,29 @@
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index a2458f1..56d25c4 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -1536,6 +1536,11 @@ struct test_case {
+             }
+ 
+             double err = ud->tc->err(f1.data(), f2.data(), f1.size());
++            // TEST_PRINT_ERR=1: the measured error of every compared output (the same measure the limit applies to)
++            static const bool print_err = getenv("TEST_PRINT_ERR") != nullptr;
++            if (print_err) {
++                printf("[%s] ERR = %.3e (limit %.1e) ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
++            }
+             if (err > ud->tc->max_err(ud->backend1)) {
+                 printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
+                 //for (int i = 0; i < (int) f1.size(); i++) {
+@@ -12790,6 +12795,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 81920, 1, 4096, {1, 1}, {1, 1}));  // 220 MiB
+             return test_cases;
+         }
++        if (atoi(getenv("PERF_MATVEC")) == 4) {   // the one-token matvecs of Qwen3.8-Flash-Next (qwen4exp), all Q8_0
++            for (auto mk : std::vector<std::pair<int, int>>{{10240, 2560}, {6144, 2560}, {2560, 6144}, {12288, 2560}, {320, 10240}, {10240, 320}, {640, 2560}, {2560, 640}, {248320, 2560}}) {
++                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, 1, mk.second, {1, 1}, {1, 1}));
++            }
++            return test_cases;
++        }
+         for (ggml_type ta : {GGML_TYPE_Q5_K, GGML_TYPE_Q8_0}) {
+             test_cases.emplace_back(new test_mul_mat(ta, GGML_TYPE_F32, 32768, 1, 1280, {1, 1}, {1, 1}));
+             test_cases.emplace_back(new test_mul_mat(ta, GGML_TYPE_F32, 8192, 1, 4096, {1, 1}, {1, 1}));
