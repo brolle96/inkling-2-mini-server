@@ -1880,3 +1880,6 @@ build):
 
 The daily build `build-dl-noomp` was rebuilt with it at 08:23 (engine commit `709a90a`). State at 08:27: the
 uncensored Inkling 2 Mini is on the daily port.
+
+Check of DeepSeek on the daily build with the saved file (08:28): the first reply after the start 17.1 tok/s
+(14.4 18.3 19.4 per 100 tokens, 66% of the picks on the cards), the second 15.0.

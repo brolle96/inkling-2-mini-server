@@ -22,7 +22,9 @@
 #     300-token replies of code after fresh 15,500-token prompts: 17.6 / 18.3 / 18.5 / 18.7 tok/s without it,
 #     18.0 / 19.9 / 22.2 / 22.2 with it (nothing on the first reply after a start, +20% from the third on).
 #     One case was slower with it: a prose reply right after code, 19.7 against 21.1 tok/s (600 tokens).
-#     WRITE_MEMORY=0 in front of the start command turns it off.
+#     WRITE_MEMORY=0 in front of the start command turns it off. The engine keeps this memory in a small file
+#     next to the model (<model>.gguf.usage.json.wm) and reads it at start, so the first reply after a start
+#     gains too (17.7 -> 21.5 tok/s); delete the file to start from nothing.
 #
 #   qwen-tokenwing start     start it (takes about 30 seconds)
 #   qwen-tokenwing stop      stop it

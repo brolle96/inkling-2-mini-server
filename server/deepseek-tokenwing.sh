@@ -44,7 +44,9 @@
 # reply starts when the pool is full (a wait of 0.8 to 1.5 s at the end of a large prompt part; a short follow-up
 # turn does not wait). 300-token replies after fresh 12,400-token prompts: 12.5 tok/s before; with it the first
 # reply after a start is unchanged, the second 13.7 to 14.3, from the third on 15.2 to 16.2. WRITE_MEMORY=0 turns
-# it off.
+# it off. The engine keeps this memory in a small file next to the model (<model>.gguf.usage.json.wm) and reads
+# it at start, so the first reply after a start gains too (12.1 -> 15.4 to 17.1 tok/s); delete the file to start
+# from nothing.
 #
 # Installed on the server as /ai/models/deepseek-tokenwing. Settings: CTX (context size), PORT, HOST, COPROC,
 # WRITE_MEMORY,
