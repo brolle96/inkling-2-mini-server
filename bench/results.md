@@ -1643,3 +1643,109 @@ A check on the whole model is not possible with this engine: the same request tw
 log-probabilities that differ by up to 1.0 among the top five tokens, with the old kernel as with the new one
 (prompt of 10,000 tokens, 3 questions, 32 tokens each). So the kernel-level numbers above are the precision
 evidence.
+
+## 2026-11-29 22:30 to 2026-11-30 07:30, the slow start of every reply after a prompt, and "writing memory" (patch 19)
+
+(The connection from the Mac to the server was down from about 00:30 to 06:00; nothing ran in that time.)
+
+**DeepSeek does not have Qwen's long-context problem.** DeepSeek V4.1 Flash Coder, co-processor layout, 400
+written tokens after a fresh prompt: 15.7 tok/s after 12,400 tokens, 15.6 after 40,500 (read at 213 and 195
+tok/s). Its attention already reads only the selected positions.
+
+**The SSD is at its limit on a miss.** Direct reads of expert-sized pieces from the model file (`ssdlat.py`, WD
+Blue SN5000): one 0.88 MiB piece alone 479 us, three at once 807 us each, eight at once 1,718 us; one whole
+2.93 MiB expert as one piece 882 us; throughput tops out at 4.0 to 4.5 GiB/s. So an expert that is not in memory
+costs about 0.9 ms (Qwen) or 2.7 ms (DeepSeek) whatever the engine does; only fewer misses help.
+
+**What a reply looks like after a fresh prompt** (`ramp.py`: a 12,400-token prompt, then a task; writing speed
+per 100 tokens; DeepSeek Coder through its start script):
+
+| Task | tok/s per 100 written tokens | Whole reply |
+|---|---|---|
+| Python class with tests | 9.9 12.8 14.1 15.8 17.9 16.9 17.5 16.2 17.3 19.0 | 15.2 |
+| Rust module | 10.0 14.7 16.4 16.9 16.2 16.3 17.2 18.2 18.4 15.8 | 15.6 |
+| Prose | 9.9 13.3 14.8 15.1 15.1 17.6 19.1 18.9 18.8 | 15.1 |
+| Python class again | 10.1 13.2 15.2 16.4 17.6 17.2 16.7 15.7 17.1 18.2 | 15.3 |
+
+Every reply starts at 10 tok/s and needs 400 to 500 tokens to reach 17 to 19, also when the reply before had
+reached 19. A short reply, the usual case for a coding agent, never gets out of the slow part. The engine's own
+time split over the first 100 tokens: processor 43 to 46 ms, cards 59 to 64 ms, SSD wait 8 ms, 93 to 100 ms per
+token, 35 to 42% of the expert picks on the cards. Once adapted: 23 / 37.5 / under 3 ms, 50 ms, 72%.
+
+Why:
+
+1. Reading a prompt gives the prompt's own work the places of the AMD card's expert pool (about 750 of 1,076
+   places are emptied) and runs every layer's experts through system memory.
+2. The engine ranks which experts sit on the cards and in memory by use counts, and a prompt call wiped the
+   counts of the reply before (it aged them by its own length: a 12,000-token prompt by 2^-190). So after any
+   prompt it only knew what READING the prompt's end had used.
+3. The emptied pool places were refilled while the reply ran, only from experts that happened to be in system
+   memory, and every upload interrupts the card's computing (60 to 70 ms of card time per token at the start
+   against 37.5 ms later).
+
+**Patch 19, "writing memory"** (own code in `llama-moe-stream.cpp`; it only decides which experts are where,
+never a result):
+
+- A prompt no longer wipes the use counts of the reply before, for the cards' pool and for system memory
+  (active once 64 reply tokens have been counted; the first prompt after a start behaves as before).
+- At the end of a prompt the pool's free places are filled by those counts, also with experts that are not in
+  system memory (the uploader reads them from the model file), and **the reply starts only when the pool is
+  full again**: one wait of about 1.4 s for about 750 experts while the card is idle.
+- The experts writing used that the prompt pushed out of system memory are read back at the lowest read
+  priority (about 1,000 per prompt), the most valuable first.
+
+Switches: `MOE_STREAM_VF_WRITE_MEMORY=0`, `MOE_STREAM_WM_FILL_WAIT=0`, `MOE_STREAM_WM_FILL_SSD=0`,
+`MOE_STREAM_WM_RELOAD=0` turn the parts off.
+
+What each step alone gave (same four tasks, build `build-dev`):
+
+| Step | Result |
+|---|---|
+| Counts kept for the cards' pool only | Rust task 16.9 instead of 15.6, others the same; the first 100 tokens unchanged (11) |
+| + reload into system memory | no change (first try: nothing was reloaded, because the memory values were wiped too) |
+| + values for system memory kept | reload works (about 1,000 experts per prompt), first 100 tokens still 10 to 12 |
+| + pool places filled from the model file | 160 to 190 places per prompt come from the SSD; no gain while the refill ran beside the reply |
+| Pool kept out of the prompt's reach (`--moe-stream-vram-lend-prompt 0`) | worse: the pool shrinks to 17 experts per layer and the prompt still borrows places |
+| + the reply waits for the refill | **the step that works**, table below |
+
+DeepSeek Coder through its start script, the same fresh 12,400-token prompts, 1,000 tokens each (the first task has
+no reply before it, so it is the same in both rows):
+
+| | Python class | Rust module | Prose | Python class again | Rust module again |
+|---|---|---|---|---|---|
+| Before, whole reply | 15.2 | 15.6 | 15.1 | 15.3 | |
+| Writing memory, whole reply | 15.2 | **17.4** | 14.6 | 15.6 | 16.2 |
+| Before, tok/s per 100 tokens | 9.9 12.8 14.1 15.8 | 10.0 14.7 16.4 16.9 | 9.9 13.3 14.8 15.1 | 10.1 13.2 15.2 16.4 | |
+| Writing memory, per 100 tokens | 10.0 13.1 14.8 16.4 | 12.2 17.2 18.3 16.4 | 9.3 13.4 15.5 15.9 | 11.7 12.9 15.1 16.7 | 12.1 16.0 16.7 16.8 |
+
+The wait at the end of each prompt was 1.40 to 1.53 s for 749 experts (160 to 250 of them read from the model
+file). On the engine's own test start with its timers, a 600-token reply of the Rust task after three short
+replies reached 18.6 tok/s (12.9 16.5 18.8 22.0 22.9 23.5 per 100 tokens, 72% of the picks on the cards) against
+14.3 to 15.4 with the refill running beside the reply; that high value did not repeat in the five-task run.
+
+Honest size of it: +4% to +12% on replies of code after a reply of code, nothing on the first reply after a
+start and on a change from code to prose, and the first 100 tokens are still the slow part (12 instead of 10
+tok/s). The wait costs 1.4 s before the first token, so replies under about 80 tokens gain nothing. Over the
+first 100 tokens the cards still serve only 42 to 54% of the picks: the counts of the reply before predict the
+start of the next reply only partly, and the pool's follower then swaps while the card computes. What would
+remove the slow start entirely is not built: keeping the borrowed places' experts (in page-locked memory or by a
+smaller prompt work area) and a ranking made for the first tokens of a reply.
+
+**The same on Qwen** (uncensored 4-bit, through its start script, 600-token replies after fresh 15,500-token
+prompts; the wait at a prompt's end is 1.9 to 2.2 s for 1,458 experts):
+
+| | Python class | Rust module | Prose | Python class again |
+|---|---|---|---|---|
+| Writing memory off, whole reply | 20.0 | 19.9 | 21.1 | 19.8 |
+| Writing memory on, whole reply | 19.5 | **21.5** | 19.7 | **20.6** |
+| Off, first 100 tokens | 15.4 | 15.0 | 15.7 | 15.5 |
+| On, first 100 tokens | 15.3 | 18.1 | 14.2 | 17.6 |
+
+Code after code gains 4 to 8% (the first 100 tokens 15 to 20%), prose after code loses 7%. So the start scripts
+differ: **on for DeepSeek, off for Qwen** (`WRITE_MEMORY=1` in front of Qwen's start command turns it on). A
+prompt part of under about 1,000 new tokens does not empty the pool, so in a running session with a cached
+context the wait does not happen.
+
+Both start scripts were checked on the rebuilt daily build (`build-dl-noomp`, 30 Nov 06:42; the binaries of 29
+Nov 15:48 are in `build-dl-noomp/bin.bak-2026-11-29`): DeepSeek 400-token replies 13.1 and 14.1 tok/s after
+fresh 12,400-token prompts (wait 1.38 s), Qwen 18.6 and 19.3 after 15,500-token prompts.

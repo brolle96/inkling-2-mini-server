@@ -38,7 +38,15 @@
 # tokens); reading 230 tok/s on 12,400 tokens. COPROC=0 gives the old layout (NV_LAYERS). The full model keeps
 # the old layout (not measured with the co-processor).
 #
+# Writing memory (WRITE_MEMORY=1, the default since 2026-11-30; our patch 19): reading a prompt empties most of the
+# AMD card's expert pool and used to wipe the engine's record of which experts writing uses, so every reply started
+# at half speed. Now the record survives a prompt, the pool is refilled from it while the card is idle, and the
+# reply starts when the pool is full (a wait of about 1.4 s at the end of a prompt of more than about 1,000 new
+# tokens). 1,000-token replies of code after a reply of code and a fresh 12,400-token prompt: 15.3 to 15.6 before,
+# 15.6 to 17.4 with it; the first 100 tokens 12 instead of 10 tok/s. WRITE_MEMORY=0 turns it off.
+#
 # Installed on the server as /ai/models/deepseek-tokenwing. Settings: CTX (context size), PORT, HOST, COPROC,
+# WRITE_MEMORY,
 # NV_LAYERS (layers whose experts sit on the NVIDIA card when COPROC=0), RAM_FREE (system memory the engine leaves
 # alone; reading a long prompt needs about 2 GiB of it), BIN (the engine build).
 #
@@ -51,6 +59,7 @@ PORT=${PORT:-9931}
 HOST=${HOST:-0.0.0.0}
 CTX=${CTX:-196608}
 RAM_FREE=${RAM_FREE:-5GiB}
+WRITE_MEMORY=${WRITE_MEMORY:-1}
 LOG=$HERE/deepseek-tokenwing.log
 PIDF=$HERE/deepseek-tokenwing.pid
 WHICHF=$HERE/deepseek-tokenwing.which
@@ -109,6 +118,7 @@ start)
     fi
     export LLAMA_API_KEY
     export DO_NOT_TRACK=1
+    export MOE_STREAM_VF_WRITE_MEMORY=$WRITE_MEMORY   # our patch 19 (0 = the engine's old behaviour after a prompt)
     [ -f /etc/profile.d/rocm.sh ] && source /etc/profile.d/rocm.sh
     [ -f /etc/profile.d/cuda.sh ] && source /etc/profile.d/cuda.sh
 

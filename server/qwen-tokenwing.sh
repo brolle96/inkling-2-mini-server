@@ -16,6 +16,11 @@
 #   - the context cache is 8-bit (-ctk q8_0 -ctv q8_0), as before. A 16-bit cache is more exact but takes 2.2 GiB
 #     more of the AMD card, which leaves room for 28 instead of 45 pool experts per layer.
 #
+#   - writing memory (our patch 19) is OFF here by default: measured on this model with 600-token replies after
+#     fresh 15,500-token prompts it gave 21.5 and 20.6 against 19.9 and 19.8 tok/s on code after code (the first
+#     100 tokens 18 instead of 15), but 19.7 against 21.1 on prose after code, and it waits about 2 s at the end of
+#     a long prompt. WRITE_MEMORY=1 in front of the start command turns it on.
+#
 #   qwen-tokenwing start     start it (takes about 30 seconds)
 #   qwen-tokenwing stop      stop it
 #   qwen-tokenwing status    is it running, and how full are the cards
@@ -40,6 +45,7 @@ HOST=${HOST:-0.0.0.0}
 CTX=${CTX:-196608}
 NV_LAYERS=${NV_LAYERS:-5,6}
 RAM_FREE=${RAM_FREE:-5GiB}
+WRITE_MEMORY=${WRITE_MEMORY:-0}
 LOG=$HERE/qwen-tokenwing.log
 PIDF=$HERE/qwen-tokenwing.pid
 
@@ -78,6 +84,7 @@ start)
     export DO_NOT_TRACK=1
     export MOE_STREAM_GUESS_HC_FUSED=1      # our patch 1: merged hyper-connection steps in the prediction path
     export MOE_STREAM_WARM=1                # our patch 4: predicted experts into the processor's cache ahead of use
+    export MOE_STREAM_VF_WRITE_MEMORY=$WRITE_MEMORY   # our patch 19 (see the top of this file)
     [ -f /etc/profile.d/rocm.sh ] && source /etc/profile.d/rocm.sh
     [ -f /etc/profile.d/cuda.sh ] && source /etc/profile.d/cuda.sh
 

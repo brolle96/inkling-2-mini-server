@@ -1,0 +1,368 @@
+diff --git a/src/llama-moe-stream.cpp b/src/llama-moe-stream.cpp
+index 41d6408..d43957a 100644
+--- a/src/llama-moe-stream.cpp
++++ b/src/llama-moe-stream.cpp
+@@ -4438,6 +4438,7 @@ ggml_tensor * llama_moe_stream::create_pool(int32_t il, const std::string & name
+             sl->slot_off[s] = 1;   // the zero block and the slots above it: never a slot to take
+         }
+         sl->el_refill.assign(nsz, 0);
++        sl->wm_reload.assign(nsz, 0);
+         sl->zone.assign(n_expert_total, 0);   // per expert (the zone's experts at the last check)
+         sl->el_zero_known.assign(nsz, 0);       // the zero block is written zero below (create_pool)
+         sl->el_res.assign(nsz, 0);              // no slot holds RAM yet (fresh pools; else set to 1 at the allocation)
+@@ -6501,6 +6502,11 @@ void llama_moe_stream::io_loop_t(int ith) {
+ // mtx must be held: the slot's bytes are in place - it goes READY (an I/O thread's last chunk of a read; the uploader
+ // after a copy-back from the VRAM pool, through the same function)
+ void llama_moe_stream::slot_settle_ready(llama_moe_stream_layer & sl, int32_t slot) {
++    if (!sl.wm_reload.empty() && sl.wm_reload[slot]) {   // a writing-memory reload landed: a resident with its own keep value from now on,
++        sl.wm_reload[slot]     = 0;                      // not an unused guess (which is worth 0 and the first victim of the next guess read)
++        sl.slot_prefetch[slot] = 0;
++        wm_n_landed           += 1;
++    }
+     if (!sl.el_land.empty() && sl.el_land[slot]) {   // the write landed - the slot holds RAM from now on
+         sl.el_land[slot] = 0;
+         sl.el_res[slot]  = 1;
+@@ -7183,6 +7189,9 @@ void llama_moe_stream::drop_slot(llama_moe_stream_layer & sl, int32_t slot, int3
+     if (!sl.el_refill.empty()) {
+         sl.el_refill[slot] = 0;    // whatever takes the slot now is no idle-time refill
+     }
++    if (!sl.wm_reload.empty()) {
++        sl.wm_reload[slot] = 0;    // (nor a writing-memory reload)
++    }
+ }
+ 
+ // the ids a recorded run picked: [n_tokens, n_moe, k], so that the engine can prefetch exactly what
+@@ -10245,6 +10254,23 @@ void llama_moe_stream::end_call(bool complete) {
+         if (p1.vram_end_fill > 0 && complete && !vf_call_one && (decode_phase || p1_prompt_end_call) && (tail_on || !lm_lend_max_g.empty() || !lend_lent_g.empty()) && tail_refill_due &&
+                 vf_fill_fn != nullptr) {
+             end_fill();
++            // Writing memory (ours): the reply starts only when the fill's copies are in their places. Left to the uploader while
++            // the reply ran, the refill of the places a prompt had borrowed took the first 200 to 400 words, and every upload
++            // interrupted the card's own work (DeepSeek V4.1 Flash Coder: 60 to 70 ms of card time per word over the first 100 words
++            // against 37 ms later). Now, with the card idle, it is one wait at the prompt's end (MOE_STREAM_WM_FILL_WAIT=0 = no wait)
++            static const bool wm_fill_wait = !(getenv("MOE_STREAM_WM_FILL_WAIT") && atoi(getenv("MOE_STREAM_WM_FILL_WAIT")) == 0);
++            if (wm_fill_wait && vf_wm_active() && vf_drain_fn != nullptr && !vf_jobs.empty()) {
++                const int64_t t_w0 = ggml_time_us();
++                const size_t  n_j  = vf_jobs.size();
++                (this->*vf_drain_fn)(lock);
++                wm_fill_wait_us += ggml_time_us() - t_w0;
++                wm_fill_waits   += 1;
++                if (wm_fill_waits <= 6 || wm_fill_waits % 16 == 0) {
++                    fprintf(stderr, "llama_moe_stream: writing memory: waited %.0f ms at this prompt's end for %zu experts to be copied into "
++                            "their VRAM places (%lld of all such fills came from the experts file)\n", (ggml_time_us() - t_w0)/1000.0, n_j,
++                            (long long) vf_n_fill_ssd);
++                }
++            }
+         }
+         if (tt) { moe_tt("E end_fill"); }
+         vf_ev_tick = false;
+@@ -10271,6 +10297,10 @@ void llama_moe_stream::end_call(bool complete) {
+         ca_jobs0 = ca_jobs; ca_experts0 = ca_experts; ca_found0 = ca_found; ca_wait_us0 = ca_wait_us; ca_follow0 = ca_follow;
+         ca_too_late0 = ca_too_late; ca_left0 = ca_left;
+     }
++    // writing memory, the RAM pools: at the end of a prompt (the same calls the end fill looks at) the replies' experts come back
++    if (complete && !vf_call_one && (decode_phase || p1_prompt_end_call)) {
++        wm_ram_reload();   // (mtx held)
++    }
+     if (el_on || sh_on) {
+         el_at_call_end(complete);   // a give-back, the slot shares' check (mtx held)
+     }
+@@ -12341,7 +12371,19 @@ int64_t llama_moe_stream::remap_needed(llama_moe_stream_layer & sl, const int32_
+         // by them, and the reply's own 6 picks a word could not move them - 41 % of a reply's picks were held in VRAM where the
+         // 24 places a layer cover about 70 %. MOE_STREAM_VF_PROMPT_RECENCY=0: the old counts
+         static const bool vf_prompt_recency = !(getenv("MOE_STREAM_VF_PROMPT_RECENCY") && atoi(getenv("MOE_STREAM_VF_PROMPT_RECENCY")) == 0);
+-        if (vf_prompt_recency && !decode_phase && n_tok > 1 && k > 0) {
++        // Writing memory (ours, 2026-11-29; MOE_STREAM_VF_WRITE_MEMORY=0 = off): the counts are what the VRAM pool is ranked by, and
++        // after a prompt call they were the prompt's alone (the counts from before decay by the call's length) - so every reply began
++        // with the experts of READING the prompt's last tokens in VRAM and needed 400 to 500 words to bring back the ones WRITING
++        // uses (DeepSeek V4.1 Flash Coder after a 12k-token prompt: 10 tok/s over the first 100 words, 13, 15, ... 18 to 19 from
++        // word 500 on; the same after every prompt, also when the reply before had reached 19). Once reply words have been counted
++        // (vf_wm_min_words), a prompt call leaves the counts as the last reply left them and adds its own picks times
++        // MOE_STREAM_VF_PROMPT_SCALE (default 0: nothing); the fill at the prompt's end then ranks by these counts too (end_fill).
++        // The counts only decide which experts sit in VRAM - never a result.
++        if (vf_prompt_recency && !decode_phase && n_tok > 1 && k > 0 && vf_wm_active() && vf_wm_prompt_scale() <= 0.0) {
++            // (the reply's counts stay)
++        } else if (vf_prompt_recency && !decode_phase && n_tok > 1 && k > 0) {
++            const bool   wm    = vf_wm_active();
++            const double wm_sc = wm ? vf_wm_prompt_scale() : 1.0;
+             const double h_r = (double) std::max<uint32_t>(1, p1.vram_follow_recent);
+             const double h_l = (double) std::max<uint32_t>(1, p1.vram_follow_longterm);
+             std::vector<double> w_r(sl.n_expert, 0.0), w_l(sl.n_expert, 0.0);
+@@ -12357,10 +12399,10 @@ int64_t llama_moe_stream::remap_needed(llama_moe_stream_layer & sl, const int32_
+                     w_l[e] += a_l;
+                 }
+             }
+-            const double dec_r = std::exp2(-(double) n_tok/h_r), dec_l = std::exp2(-(double) n_tok/h_l);
++            const double dec_r = wm ? 1.0 : std::exp2(-(double) n_tok/h_r), dec_l = wm ? 1.0 : std::exp2(-(double) n_tok/h_l);
+             for (uint32_t e = 0; e < sl.n_expert; e++) {
+-                sl.vf_recent[e] = (uint32_t) std::min<double>(4.0e9, std::llround(sl.vf_recent[e]*dec_r + w_r[e]));
+-                sl.vf_long  [e] = (uint32_t) std::min<double>(4.0e9, std::llround(sl.vf_long  [e]*dec_l + w_l[e]));
++                sl.vf_recent[e] = (uint32_t) std::min<double>(4.0e9, std::llround(sl.vf_recent[e]*dec_r + wm_sc*w_r[e]));
++                sl.vf_long  [e] = (uint32_t) std::min<double>(4.0e9, std::llround(sl.vf_long  [e]*dec_l + wm_sc*w_l[e]));
+             }
+         } else {
+         for (int64_t i = 0; i < n; i++) {
+@@ -12568,8 +12610,14 @@ int64_t llama_moe_stream::remap_needed(llama_moe_stream_layer & sl, const int32_
+     // Policy decay: a prompt's tokens pass time like decode words, so every prompt ubatch ages the values by its own
+     // length (without it, in a multi-turn chat the previous reply's experts outranked the new prompt's, which start at
+     // 0). With --moe-stream-prompt-values 1 the prompt's uses also count, as decode words would (2^(-tokens to the end / W)).
++    // Writing memory (ours; see wm_ram_reload): once replies have been counted, a prompt ubatch ages the values by at most
++    // MOE_STREAM_WM_PROMPT_AGE tokens (default 0: not at all) - a 12k-token prompt used to age them by 2^-190, so after any prompt
++    // no expert had a value and the reply began with whatever READING the prompt's end had left in RAM.
+     if (policy == MOE_STREAM_POLICY_DECAY && !decode_phase && wave == 0) {
+-        const float age = std::exp2(-(float) n_tok/p1.evict_halflife);
++        static const float wm_age_cap = getenv("MOE_STREAM_WM_PROMPT_AGE") ? std::max(0.0f, (float) atof(getenv("MOE_STREAM_WM_PROMPT_AGE"))) : 0.0f;
++        static const bool  wm_ram_on  = !(getenv("MOE_STREAM_WM_RELOAD") && atoi(getenv("MOE_STREAM_WM_RELOAD")) == 0);
++        const float n_age = wm_ram_on && vf_wm_active() ? std::min((float) n_tok, wm_age_cap) : (float) n_tok;
++        const float age = std::exp2(-n_age/p1.evict_halflife);
+         for (uint32_t e = 0; e < sl.n_expert; e++) {
+             sl.p1_dval[e]  = sl.p1_dval[e]*p1_decay(n_tok_outer - sl.p1_dword[e])*age;
+             sl.p1_dword[e] = n_tok_outer;
+@@ -19653,6 +19701,124 @@ void llama_moe_stream::psplit_end_call() {
+ // --moe-stream-vram-end-fill: the rank key of an expert for the tail's fill and VRAM follow's tick - VRAM follow's counts (recent << 32 |
+ // long-term), or, while the end fill runs, the call's prompt-end weight (x 16, a 2^-(distance)/128 sum) of a layer that computed it in
+ // this call (0 for the others)
++// Writing memory for the RAM pools (ours, 2026-11-29; MOE_STREAM_WM_RELOAD=0 = off). Why: a prompt call fills every layer's RAM
++// pool with the experts of READING the prompt (its waves evict by age and its last ubatch leaves the experts of the prompt's last
++// tokens), so a reply began with the experts of WRITING on the SSD: DeepSeek V4.1 Flash Coder wrote the first 100 words after a
++// 12k-token prompt at 10 tok/s, the next at 13, 15, ... and 18 to 19 only from word 500 on - after every prompt, also when the
++// reply before had reached 19. Policy decay keeps every expert's decayed reply use count (p1_dval; prompts do not touch it, and an
++// expert keeps it when it leaves RAM or VRAM), so the experts writing used are known. At the end of a prompt-end call: per layer,
++// the experts with a value that are neither in RAM nor held, best first, each against the resident worth least - it is replaced
++// when the newcomer's value is > MOE_STREAM_WM_RELOAD_RATIO (1.5) x its own + a floor. The reads go to the refill queue (behind
++// every needed and guessed read, a few at a time; a read a call needs is promoted, one whose slot a call takes is taken back),
++// the most valuable expert of all layers first; a reload that landed is a resident with its own value. At most
++// MOE_STREAM_WM_RELOAD_MAX experts per layer (48) and MOE_STREAM_WM_RELOAD_TOTAL (1500) per prompt.
++// It only decides which experts are in RAM when the reply starts - never a result.
++void llama_moe_stream::wm_ram_reload() {
++    static const int    mode      = getenv("MOE_STREAM_WM_RELOAD") ? atoi(getenv("MOE_STREAM_WM_RELOAD")) : 1;
++    static const int    max_layer = getenv("MOE_STREAM_WM_RELOAD_MAX") ? std::max(1, atoi(getenv("MOE_STREAM_WM_RELOAD_MAX"))) : 48;
++    static const int    max_total = getenv("MOE_STREAM_WM_RELOAD_TOTAL") ? std::max(1, atoi(getenv("MOE_STREAM_WM_RELOAD_TOTAL"))) : 1500;
++    static const double ratio     = getenv("MOE_STREAM_WM_RELOAD_RATIO") ? std::max(1.0, atof(getenv("MOE_STREAM_WM_RELOAD_RATIO"))) : 1.5;
++    static const double v_floor   = getenv("MOE_STREAM_WM_RELOAD_FLOOR") ? std::max(0.0, atof(getenv("MOE_STREAM_WM_RELOAD_FLOOR"))) : 0.02;
++    static const int    io        = getenv("MOE_STREAM_WM_RELOAD_IO") ? std::max(1, atoi(getenv("MOE_STREAM_WM_RELOAD_IO"))) : 3;
++    if (mode == 0 || policy != MOE_STREAM_POLICY_DECAY || io_threads.empty() || il_of_moe.empty() || !vf_wm_active()) {
++        if (mode == 2) {
++            fprintf(stderr, "llama_moe_stream: writing memory: no reload (policy decay %d, io threads %zu, layers %zu, reply words %lld)\n",
++                    policy == MOE_STREAM_POLICY_DECAY ? 1 : 0, io_threads.size(), il_of_moe.size(), (long long) vf_words);
++        }
++        return;
++    }
++    const int64_t t0 = ggml_time_us();
++    struct todo_t { float v; int32_t il, e, s; };
++    std::vector<todo_t> todo;
++    std::vector<std::pair<float, int32_t>> cand, res;
++    int64_t n_cand = 0;
++    for (const int32_t il : il_of_moe) {
++        auto & sl = *layers[il];
++        if (sl.p1_dval.empty() || sl.wm_reload.empty() || sl.el_refill.empty()) {
++            continue;
++        }
++        cand.clear();
++        for (int32_t e = 0; e < (int32_t) sl.expert_slot.size(); e++) {
++            if (sl.expert_slot[e] >= 0 || sl.vx_held(e) || sl.cp_has(e) || sl.p1_dval[e] <= 0.0f || (!sl.vf_in.empty() && sl.vf_in[e])) {
++                continue;   // (vf_in: on its way into a VRAM place)
++            }
++            const float v = sl.p1_dval[e]*p1_decay(n_tok_outer - sl.p1_dword[e]);
++            if (v > (float) v_floor) {
++                cand.push_back({ v, e });
++            }
++        }
++        if (cand.empty()) {
++            continue;
++        }
++        n_cand += (int64_t) cand.size();
++        std::sort(cand.begin(), cand.end(), [](const auto & a, const auto & b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
++        res.clear();   // (value, slot) of what may go: an EMPTY slot (-1), a READY resident nothing holds
++        for (int32_t s = 0; s < (int32_t) sl.n_slots; s++) {
++            if (sl.slot_off[s] || sl.keep[s] || (!sl.vf_mark.empty() && sl.vf_mark[s])) {
++                continue;
++            }
++            if (sl.slot_state[s] == MOE_STREAM_SLOT_EMPTY) {
++                res.push_back({ -1.0f, s });
++            } else if (sl.slot_state[s] == MOE_STREAM_SLOT_READY) {
++                const int32_t e = sl.slot_expert[s];
++                res.push_back({ e >= 0 && sl.p1_dval[e] > 0.0f ? sl.p1_dval[e]*p1_decay(n_tok_outer - sl.p1_dword[e]) : 0.0f, s });
++            }
++        }
++        std::sort(res.begin(), res.end(), [](const auto & a, const auto & b) { return a.first != b.first ? a.first < b.first : a.second < b.second; });
++        for (size_t i = 0; i < cand.size() && i < res.size() && (int) i < max_layer; i++) {
++            if (res[i].first >= 0.0f && !((double) cand[i].first > ratio*(double) res[i].first + v_floor)) {
++                break;   // the residents left are worth as much as the experts left outside
++            }
++            todo.push_back({ cand[i].first, il, cand[i].second, res[i].second });
++        }
++    }
++    wm_n_calls += 1;
++    wm_n_cand  += n_cand;
++    if (todo.empty()) {
++        if (mode == 2) {
++            fprintf(stderr, "llama_moe_stream: writing memory: nothing to read back at this prompt's end (%lld experts with a value outside RAM)\n",
++                    (long long) n_cand);
++        }
++        return;
++    }
++    std::sort(todo.begin(), todo.end(), [](const todo_t & a, const todo_t & b) {
++        return a.v != b.v ? a.v > b.v : a.il != b.il ? a.il < b.il : a.e < b.e;
++    });
++    if ((int) todo.size() > max_total) {
++        todo.resize((size_t) max_total);
++    }
++    el_refill_io = std::max<int32_t>(el_refill_io, io);
++    for (const todo_t & t : todo) {
++        auto & sl = *layers[t.il];
++        drop_slot(sl, t.s, t.e, /* taker_guess = */ true);
++        enqueue(sl, t.e, t.s, /* prefetch = */ true, 0, -1, 0, false, false, /* refill = */ true);
++        sl.el_refill[t.s] = 1;   // (promoted when a call needs it, taken back when a call takes its slot)
++        sl.wm_reload[t.s] = 1;
++    }
++    cv_work.notify_all();
++    const int64_t landed0 = wm_n_landed;
++    wm_n_queued += (int64_t) todo.size();
++    if (wm_n_calls <= 6 || wm_n_calls % 16 == 0) {
++        fprintf(stderr, "llama_moe_stream: writing memory: at this prompt's end %zu experts are read back into RAM at the lowest priority "
++                "(best value %.2f, last %.2f; %lld experts with a value were outside; %.2f ms to choose); so far %lld queued, %lld landed; "
++                "VRAM places filled from the experts file so far %lld (jobs waiting for their copy now %zu)\n",
++                todo.size(), (double) todo.front().v, (double) todo.back().v, (long long) n_cand, (ggml_time_us() - t0)/1000.0,
++                (long long) wm_n_queued, (long long) landed0, (long long) vf_n_fill_ssd, vf_jobs.size());
++    }
++}
++
++// Writing memory of VRAM follow (see the counts in the remap op): on by default, active once this many reply words were counted
++bool llama_moe_stream::vf_wm_active() const {
++    static const bool on = !(getenv("MOE_STREAM_VF_WRITE_MEMORY") && atoi(getenv("MOE_STREAM_VF_WRITE_MEMORY")) == 0);
++    static const int64_t min_words = getenv("MOE_STREAM_VF_WM_MIN_WORDS") ? std::max(1, atoi(getenv("MOE_STREAM_VF_WM_MIN_WORDS"))) : 64;
++    return on && p1.vram_follow && (int64_t) vf_words >= min_words;
++}
++
++double llama_moe_stream::vf_wm_prompt_scale() {
++    static const double sc = getenv("MOE_STREAM_VF_PROMPT_SCALE") ? std::max(0.0, atof(getenv("MOE_STREAM_VF_PROMPT_SCALE"))) : 0.0;
++    return sc;
++}
++
+ uint64_t llama_moe_stream::vf_key(const llama_moe_stream_layer & sl, uint32_t e) const {
+     if (!vf_rank_pe) {
+         return ((uint64_t) sl.vf_recent[e] << 32) | sl.vf_long[e];
+@@ -19692,7 +19858,7 @@ void llama_moe_stream::end_fill() {
+     tail_refill_due    = false;
+     tail_n_fill_calls += 1;
+     n_end_fill        += 1;
+-    vf_rank_pe = true;
++    vf_rank_pe = !vf_wm_active();   // (writing memory: the follower's counts, which the prompt left alone, instead of the prompt-end weights)
+     // value 2: the tick only where it waits on the GPU with the event (one context, no test tick switch off); else the fill alone,
+     // whose own fence is the first-word refill's (an event, or a device-wide wait under the engine lock when there is none)
+     if (p1.vram_end_fill >= 2 && vf_tick_fn != nullptr && !vf_no_tick && vf_ev_on && n_ctx_shared == 0 && vf_ctx_be != nullptr) {
+@@ -19751,7 +19917,7 @@ void llama_moe_stream::vf_dispatch(vf_job_t * jp) {
+     if (vf_sync_copy || vf_old_order) {
+         std::unique_lock<std::mutex> nolock;
+         vf_copy_sync(nolock, *jp);
+-    } else if (jp->src >= 0) {
++    } else if (jp->src >= 0 || jp->ssd) {   // (ssd: the uploader reads the expert from the experts file)
+         std::lock_guard<std::mutex> lk(vf_mtx);
+         jp->queued = true;
+         vf_queue.push_back(jp);
+@@ -19769,6 +19935,10 @@ int32_t llama_moe_stream::vf_fill_t(std::vector<vf_job_t *> * made_out) {
+     if (!tail_on && lm_lend_max_g.empty() && lend_lent_g.empty()) {   // (places lent to a call need the fill too)
+         return 0;
+     }
++    {   // writing memory: how many of this fill's jobs may come from the experts file (MOE_STREAM_WM_FILL_SSD, default 1024; 0 = none)
++        static const int cap = getenv("MOE_STREAM_WM_FILL_SSD") ? std::max(0, atoi(getenv("MOE_STREAM_WM_FILL_SSD"))) : 1024;
++        vf_fill_ssd_left = !FIXED && vf_wm_active() && vf_thread.joinable() && !vf_sync_copy && !vf_old_order ? cap : 0;
++    }
+     vx_pad_clean();   // the row padding of the places other uses had: zeros before any of them, or a place before them, holds an expert again
+     std::vector<vf_job_t *> local;
+     std::vector<vf_job_t *> & made = made_out ? *made_out : local;
+@@ -19811,11 +19981,15 @@ int32_t llama_moe_stream::vf_fill_t(std::vector<vf_job_t *> * made_out) {
+                 s = -1;   // a discardable source is locked back - or the OS took it (it left RAM)
+             }
+             const bool ready = s >= 0 && A.slot_state[s] == MOE_STREAM_SLOT_READY;
+-            if (!FIXED && s < 0) {
++            // Writing memory (ours): a candidate without a RAM copy is taken too while the fill's allowance lasts - the uploader reads
++            // it from the experts file (after a prompt the pool's own experts are in neither: they stepped aside for the prompt's
++            // tensors, and the prompt's waves went through the RAM pools)
++            const bool from_ssd = !FIXED && s < 0 && vf_fill_ssd_left > 0 && A.expert_slot[c.e] < 0;
++            if (!FIXED && s < 0 && !from_ssd) {
+                 tail_n_fill_noram += 1;
+                 continue;
+             }
+-            if (!FIXED && !ready) {
++            if (!FIXED && !ready && !from_ssd) {
+                 vf_skip_loading += 1;
+                 continue;
+             }
+@@ -19834,6 +20008,10 @@ int32_t llama_moe_stream::vf_fill_t(std::vector<vf_job_t *> * made_out) {
+                 A.vf_mark[s] = 1;                         // the source slot: never a victim, never written into, until the switch
+                 A.vf_n_marks += 1;
+                 j->marked = true;
++            } else if (from_ssd) {
++                j->ssd = true;
++                vf_fill_ssd_left -= 1;
++                vf_n_fill_ssd    += 1;
+             }
+             made.push_back(j.get());
+             vf_jobs.push_back(std::move(j));
+@@ -20164,9 +20342,22 @@ void llama_moe_stream::vf_loop() {
+             std::this_thread::sleep_for(std::chrono::microseconds(vf_test_slow_copy_us));
+         }
+         auto & A = *layers[j->il];
++        if (j->src >= 0) {
+         vf_copy(*j, (const uint8_t *) A.weights[0].pool->data + (size_t) j->src*A.weights[0].size,
+                     (const uint8_t *) A.weights[1].pool->data + (size_t) j->src*A.weights[1].size,
+                     (const uint8_t *) A.weights[2].pool->data + (size_t) j->src*A.weights[2].size, true);
++        } else {   // writing memory: no RAM copy - the expert's bytes from the experts file (the same bytes a read into RAM gets)
++            uint8_t * stage = moe_stream_scratch(vf_stage_up, A.block_bytes);
++            ssize_t r;
++            do {
++                r = moe_stream_pread_block(file.file_id(), A, j->e, stage);
++            } while (r < 0 && errno == EINTR);
++            if (r != (ssize_t) A.block_bytes) {
++                moe_stream_fail("VRAM follow (writing memory): reading expert %d of layer %d from the experts file failed (%s)", j->e, A.il,
++                        r < 0 ? strerror(errno) : "short read");
++            }
++            vf_copy(*j, stage + A.weights[0].offs, stage + A.weights[1].offs, stage + A.weights[2].offs, true);
++        }
+         j->done.store(true);
+         vf_copies.fetch_add(1);
+         lk.lock();
+diff --git a/src/llama-moe-stream.h b/src/llama-moe-stream.h
+index f631fe1..d9e2584 100644
+--- a/src/llama-moe-stream.h
++++ b/src/llama-moe-stream.h
+@@ -449,6 +449,7 @@ struct llama_moe_stream_layer {
+     std::vector<int32_t>  el_drop_e;      // experts a give-back dropped (refill candidates; most recent last)
+     std::vector<float>    el_drop_v;      // their keep values when dropped
+     std::vector<uint8_t>  el_refill;      // [cap + n_zero] the slot's read is a take-back's refill (q_refill, the lowest read priority)
++    std::vector<uint8_t>  wm_reload;      // [cap + n_zero] the slot's read is a writing-memory reload (wm_ram_reload): its keep value is its own once it lands
+     // A ghost list (the last gh_cap experts evicted in decode words: a needed read of one = one more slot would have saved
+     // it) and a victim zone (the zone_n least valuable residents at the last check: a hit on one = one fewer slot would have
+     // cost it); both counted per check and averaged over --moe-stream-share-opts half
+@@ -1173,6 +1174,7 @@ struct llama_moe_stream {
+         int32_t src = -1;                // the RAM slot the copy reads (marked; -1 = none: the fixed mode reads at the switch)
+         bool    marked = false;
+         bool    queued = false;          // the uploader copies it (a READY source at the tick)
++        bool    ssd = false;             // real mode, writing memory: no RAM copy - the uploader reads the expert from the experts file
+         int32_t delay = 0;               // MOE_STREAM_TEST_VF_DELAY_SWITCH: call starts left before the switch may happen
+         std::atomic<bool> done{false};   // the copy has landed in the place
+         // The leaving expert's copy-back into its RAM pool, done BEFORE the incoming copy writes the place
+@@ -1458,6 +1460,10 @@ struct llama_moe_stream {
+     // call (end_call), ranked by the call's prompt-end weights (p1_pe_w, the stand-in for the window's keep values) instead of VRAM follow's
+     // counts; vf_rank_pe switches vf_fill_rank / vf_tick to those weights while it runs
+     bool     vf_rank_pe = false;
++    bool          vf_wm_active() const;   // writing memory: prompt calls leave the follower's counts alone (llama-moe-stream.cpp)
++    void          wm_ram_reload();        // writing memory: the RAM pools get the replies' experts back at a prompt's end (mtx held)
++    int64_t       wm_n_calls = 0, wm_n_queued = 0, wm_n_landed = 0, wm_n_cand = 0;
++    static double vf_wm_prompt_scale();
+     int64_t  n_end_fill = 0, n_end_fill_jobs = 0, n_end_tick_jobs = 0, n_end_fill_skip = 0;
+     uint64_t vf_key(const llama_moe_stream_layer & sl, uint32_t e) const;   // the rank key (counts, or the prompt-end weights)
+     void     end_fill();                                                     // mtx held, end_call of a complete prompt-end call
+@@ -3293,6 +3299,10 @@ struct llama_moe_stream {
+     mutable aligned_buf verify_buf;     // page-aligned scratch: the sidecar's bytes
+     mutable aligned_buf verify_buf2;    // and the model's
+     aligned_buf         vf_stage;       // VRAM follow: a sidecar read of an incoming expert (the fixed mode; O_DIRECT)
++    aligned_buf         vf_stage_up;    // the same for the uploader's own reads (writing memory: a fill job without a RAM copy)
++    int32_t             vf_fill_ssd_left = 0;   // fill jobs without a RAM copy this fill may still make
++    int64_t             vf_n_fill_ssd = 0;
++    int64_t             wm_fill_wait_us = 0, wm_fill_waits = 0;
+     mutable std::vector<llama_file *> verify_files;  // one per model shard, opened on first use
+     int64_t     n_verify = 0, bytes_verify = 0, t_verify_us = 0, n_verify_bad = 0;
+     // A failed read is retried this many times (MOE_STREAM_READ_RETRIES, default 3) with this pause
