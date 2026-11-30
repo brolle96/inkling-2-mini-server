@@ -759,7 +759,9 @@ code follow-ups run at 61 to 62, 17.5 to 22.3 and 16.2 to 17.5 tok/s.
    15,500-token prompts: 18.5 before, 22.2 from the third reply on (+20%); one case was slower, a prose reply
    right after code (19.7 against 21.1 tok/s). It is **on in both start scripts**; `WRITE_MEMORY=0` in front of
    a start command turns it off. Most of the gain is the pool part; the read-back into system memory adds 5 to 8% on
-   Qwen and little on DeepSeek.
+   Qwen and little on DeepSeek. Since 08:23 the engine also keeps this memory in a small file next to the model
+   (`<model>.gguf.usage.json.wm`) and reads it at start, so the first reply after a start gains too: DeepSeek 12.1
+   to 15.4 tok/s, Qwen 17.7 to 21.5 (delete the file or set `MOE_STREAM_WM_FILE=0` to start from nothing).
 5. **Measuring tools**: time marks inside a card piece (`GGML_TRACE_NODES`, patch 15), the test program prints its
    measured error and has Qwen's matrix shapes (patch 18), `bench/ramp.py` (writing speed per 100 tokens after a
    fresh prompt), `bench/ssdlat.py` (the SSD's latency for expert-sized reads), `bench/rocm-launch/launchbench4.cpp`.

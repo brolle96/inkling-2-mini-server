@@ -1861,3 +1861,22 @@ often missing, and little on DeepSeek. Reading back twice as many experts lowers
 not its speed; the shipped values stay.
 
 State at 08:12: the uncensored Inkling 2 Mini is on the daily port again.
+
+## 2026-11-30 08:14 to 08:27, the writing memory is kept across starts of a model
+
+Until now the first replies after every start of a model had nothing to go by (the counts start at zero), and a
+model is started every time the daily model is switched. The engine now writes the counts and values into a
+small file next to its usage table (`<model>.gguf.usage.json.wm`, 92 KB for DeepSeek, 283 KB for Qwen) at every
+prompt's end and when it stops, and reads it at start. A file that does not fit the model is ignored.
+`MOE_STREAM_WM_FILE=0` turns it off.
+
+300-token code replies after fresh long prompts, start scripts (DeepSeek on the test build, Qwen on the daily
+build):
+
+| | First reply after a start, no file | First reply after a restart, file loaded | Picks on the cards |
+|---|---|---|---|
+| DeepSeek Coder | 12.1 tok/s | **15.4** (the second 16.0) | 47% -> 61% |
+| Qwen 4-bit | 17.7 tok/s | **21.5** | 38% -> 60% |
+
+The daily build `build-dl-noomp` was rebuilt with it at 08:23 (engine commit `709a90a`). State at 08:27: the
+uncensored Inkling 2 Mini is on the daily port.
