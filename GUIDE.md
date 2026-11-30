@@ -725,6 +725,11 @@ Each has `stop` and `status` in place of `start`. In OpenCode on the Mac: `llama
 | Qwen3.8-Flash-Next uncensored 4-bit (TokenWing) | 155 to 167 (2,400 tokens), 375 to 400 (15,400), 505 (50,600) | 22.6 on chat tasks; a 300-token reply of code after a fresh 15,500-token prompt 22.2 once two replies were written (it was 18.5); 16.6 to 17.1 at 50,600 tokens of context (it was 14.6) |
 | DeepSeek V4.1 Flash Coder uncensored (TokenWing) | 160 to 180 (2,000 tokens), 230 (12,400), 195 (40,500) | 19.0 to 19.6 on a repeated 600-token rewrite; a 300-token reply of new code after a fresh 12,400-token prompt 15.2 to 16.2 once two replies were written (it was 12.5); code follow-ups in a session 16 to 17.5 |
 
+The same two tests on all three (30 Nov 07:57; `bench/ramp.py` and `bench/session_test.py`): a 300-token reply after
+a fresh prompt of 12,400 to 15,500 tokens runs at 62.9 tok/s on Inkling (flat from the first token), 22.2 on Qwen
+(21 over its first 100 tokens) and 16.0 on DeepSeek (13.6 over its first 100); in a session with the prompt cache
+code follow-ups run at 61 to 62, 17.5 to 22.3 and 16.2 to 17.5 tok/s.
+
 **What was built this night** (all in our own code; none changes a result except patch 17, which is more exact)
 
 1. **Qwen: one-token attention reads only the positions the model selected (patch 17).** Qwen picks 2,048

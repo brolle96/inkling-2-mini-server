@@ -1824,3 +1824,19 @@ six-turn sessions with the prompt cache, `bench/session_test.py`): no failure in
 happened three times (1.5 to 1.7 s for about 1,000 experts), never on a short follow-up turn.
 
 State at 07:55: the uncensored Inkling 2 Mini is on the daily port again (`/ai/models/inkling-196k start uncensored`).
+
+## 2026-11-30 07:57, the three models on the same two tests (for choosing the daily model)
+
+`bench/ramp.py` (a 300-token reply after a fresh prompt of about 12,400 to 15,500 tokens, speed per 100 tokens) and
+`bench/session_test.py` (six turns with the prompt cache). Inkling through the daily port, the two TokenWing
+models on the test port with their start scripts (writing memory on, from the third reply on).
+
+| Model | Reads the fresh prompt | Reply after it, per 100 tokens | Whole 300-token reply | Session: code follow-ups | Session: a turn that adds 3,500 prompt tokens |
+|---|---|---|---|---|---|
+| Inkling 2 Mini uncensored | 803 to 807 tok/s | 63.3 62.7 63.4 | 62.9 | 61 to 62 | read at 734, written at 62.0 |
+| Qwen3.8-Flash-Next uncensored 4-bit | 375 to 400 | 21.2 21.8 23.8 | 22.2 | 17.5 to 22.3 | read at 155, written at 15.8 to 16.8 |
+| DeepSeek V4.1 Flash Coder uncensored | 206 to 213 | 13.6 17.4 17.5 | 16.0 | 16.2 to 17.5 | read at 155, written at 14.4 |
+
+Inkling has no slow start (all of it is on the cards; nothing is streamed from memory or the SSD). Its replies
+think first: with a budget of 300 tokens the test's answers were all thinking; a plain chat request through the
+daily port answers normally (checked).
