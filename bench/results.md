@@ -1911,3 +1911,73 @@ is 3.74 ms; its 8 full-attention passes read 1.79 GB of keys and values per toke
 drop with context is the model's own, as at 47,700 tokens. After a prompt this long the AMD card keeps some
 buffers in system memory and later reads are slower until a restart (seen on 29 Nov), so the daily model was
 restarted afterwards (08:49) and checked.
+
+## 2026-11-30 09:00 to 10:20, Inkling: what a real OpenCode task costs, and the sampling step (patch 10)
+
+New goal from the owner (08:50): Inkling 2 Mini at 1,000 tok/s reading and 70 tok/s writing at real context sizes,
+no loss of accuracy, and faster on real OpenCode tasks.
+
+**What a real task is.** `bench/opencode-task/oc_task.sh` runs one OpenCode task (add two methods, write tests, run
+them, fix) on a tiny project: 7 or 8 requests, about 2,000 to 4,000 written tokens, 35 to 67 s. With a warm prompt
+cache 93% of the server's time is writing (before this step: 2,162 tokens in 36.6 s, **59.0 tok/s**). OpenCode's
+own system prompt is about 8,000 tokens and is read once per server start (706 tok/s), later sessions reuse it.
+So for OpenCode the written token decides, and it has to take 14.3 ms for 70 tok/s.
+
+**Where a written token's time went** (9,000 tokens loaded, `bench/gap_probe.py`): 15.5 to 15.6 ms with greedy
+picking, but 17.4 to 17.9 ms with the model's own sampling defaults (temperature 1, no top-k, no top-p), which is
+what OpenCode gets because it sends no sampling settings for this model. The difference was the pick itself:
+
+| part of the pick, per token | before |
+|---|---|
+| build a list of {id, logit, p} for all 200,058 tokens (2.4 MB) | 113 to 135 µs |
+| reasoning-budget step | 17 µs |
+| exp() for every entry, one call each, plus the sum and a division per entry | 807 to 852 µs |
+| slower card work afterwards (the list pushes other data out of the processor's cache) | about 0.8 ms |
+
+My first guess (the top-k sort) was wrong: with these defaults top-k is off. A faster top-k that I wrote was
+slower on real logits (89 against 71 µs) and is not in the patch.
+
+**Patch 10** (`0010-sampling-exact-vector-dist-and-direct-from-logits.patch`, engine commit `bc031efac`):
+
+1. exp() for 4 floats at once with the same double operations in the same order as the C library's expf (its
+   table, its polynomial, its fused multiply-adds). Compared with expf for **all 2,237,661,184 floats** in the
+   range: 0 differ. Below the range expf is exactly 0 for all 1,018,170,956 floats, which the code uses for
+   ruled-out tokens.
+2. The pick works on these vectors. The sum is still added one value after the other in token order, because a
+   sum of doubles depends on the order; the division gives the bits of the double division.
+3. When the chain only picks from all probabilities, the server samples straight from the logits and builds no
+   list (it is built afterwards if a request asks for probabilities).
+
+Exactness, `tests/bench-sampler-vocab`: 21 kinds of input (like real logits, 30% and 90% ruled out, very wide
+range, edges of exp's range, sorted, NaN, infinities, lists from 1 to 65,537 entries), 240 to 2,000 draws each,
+against a copy of the plain loop: **0 other picks, 0 other probabilities**. In the server
+(`bench/ident_probe.py`): 8 seeded requests (plain text, two tool calls, top-5 probabilities, temperature 0.7,
+top-k 40) give the same hash of text, tool calls and probabilities with the new code off, on, and on with the
+list built afterwards.
+
+| the pick alone, 200,058 tokens (test tool) | per draw |
+|---|---|
+| plain loop | 651 µs |
+| vectors on the list | 337 µs |
+| straight from the logits | 168 µs |
+| 30% of the tokens ruled out: plain / list / logits | 1,075 / 333 / 207 µs |
+
+What is left of the 168 µs is the one-after-the-other sum (4 processor cycles per token); the exp itself is
+hidden behind it.
+
+| writing, 196K context, 9,000 tokens loaded | before | patch 10 |
+|---|---|---|
+| default sampling (OpenCode) | 55.0 to 56.5 tok/s | **63.1 to 63.7** |
+| greedy | 62.3 to 63.8 | the same |
+| tool call (seeded) | 60.6 | 62.9 to 63.8 |
+| temperature 0.7 | 60.1 | 62.2 to 62.4 |
+| with top-5 probabilities | 55.6 | 60.0 |
+| real OpenCode task, writing (4 runs) | 59.0 | **63.1 to 63.8** |
+
+All 4 OpenCode runs after the patch finished with passing tests. Off switches: `LLAMA_SAMPLER_DIRECT=0`,
+`LLAMA_SAMPLER_DIST_FAST=0`. The daily model runs the new build since 10:05.
+
+Other findings of the morning: the gaps of about 31 ms seen 3 times per 400 tokens in a stream are tokens that
+produce no text chunk of their own, not stalls. The gather instructions of this processor are very slow (the
+first version with them was no faster than the plain loop). The engine's own library is built without AVX2, so
+the vector functions carry their own target attribute and are chosen at run time.
