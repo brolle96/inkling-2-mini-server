@@ -484,6 +484,9 @@ card (60.4); layers 18–21 only on the NVIDIA card (AMD card overflows); `power
 
 ### 6.0a Qwen3.8-Flash-Next on TokenWing: where we stopped (2026-11-29)
 
+**State of 30 Nov: §6.0c.** The uncensored 4-bit file is prepared and is what `/ai/models/qwen-tokenwing start` serves
+(the start script works again); the text below is the state of 29 Nov 09:45.
+
 The Qwen3.8-Flash-Next speed work was **stopped on 2026-11-29 at 09:45** at the owner's word ("only the 4-bit file
 is of interest"). All numbers are in `bench/results.md` (sections of 28 and 29 Nov), our engine changes in
 `patches/tokenwing/` (README there lists them with their switches).
@@ -567,6 +570,8 @@ and `8192` in place of `196608`.
 - The project's two Claude sessions share one project folder on the Mac. Commit only your own files.
 
 ### 6.0b DeepSeek V4.1 Flash on TokenWing (started 2026-11-29)
+
+**State of 30 Nov: §6.0c** (co-processor, writing memory, today's speeds); the text below is the state of 29 Nov evening.
 
 The owner asked on 2026-11-29 to make TokenWing run DeepSeek V4.1 Flash with a 196K context. **It runs.**
 
@@ -686,6 +691,96 @@ Details and the list of what would speed it up: `bench/results.md`, section 6 of
   directly, `bench/handoff_bench.cpp`), our own 5-bit dense kernel.
 - Full-performance mode now pins every clock of the AMD card (fabric, SoC and memory clocks were floating).
 - The 4-bit DeepSeek files (445 to 500 GB) were not tried.
+
+### 6.0c Night of 29 to 30 Nov: the three uncensored models (where we stopped at 09:00)
+
+The owner's goal, set 29 Nov 20:10: big changes in our own code for the uncensored Inkling 2 Mini, the uncensored
+4-bit Qwen3.8-Flash-Next and the uncensored DeepSeek V4.1 Flash Coder until 09:00, with **no shortcut that makes a
+model less intelligent or less precise**. All numbers: `bench/results.md`, the sections of 29 Nov 20:15 and later.
+Engine changes: patches 15 to 19 in `patches/tokenwing/` (README there). The Mac lost its connection to the server
+from about 00:30 to 06:00; nothing ran in that time.
+
+**Start one of them** (same daily port 9931, same API key; stop one before starting another):
+
+```bash
+/ai/models/inkling-196k start uncensored
+```
+
+```bash
+/ai/models/qwen-tokenwing start
+```
+
+```bash
+/ai/models/deepseek-tokenwing start
+```
+
+Each has `stop` and `status` in place of `start`. In OpenCode on the Mac: `llama/Inkling-2-Mini-Uncensored`,
+`llama/Qwen3.8-Flash-Next`, `llama/DeepSeek-V4.1-Flash-Coder`.
+
+**State on the morning of 30 Nov, 196K context**
+
+| Model | Reads | Writes |
+|---|---|---|
+| Inkling 2 Mini uncensored (fast llama.cpp build) | 820 tok/s short, 824 at 14,700 tokens, 507 at 103,000 | 64 tok/s short, 62 at 14,700, 50 to 52 at 103,000. Not changed this night |
+| Qwen3.8-Flash-Next uncensored 4-bit (TokenWing) | 155 to 167 (2,400 tokens), 395 to 401 (15,400), 505 (50,600) | 22.6 on chat tasks; after a fresh prompt 19.8 to 21.1 over 600 tokens (15,500 tokens of context), 16.6 to 17.1 at 50,600 (it was 14.6) |
+| DeepSeek V4.1 Flash Coder uncensored (TokenWing) | 160 to 180 (2,000 tokens), 230 (12,400), 195 (40,500) | 19.0 to 19.6 on a repeated 600-token rewrite; new code after a fresh 12,400-token prompt 15.2 to 17.4 over 1,000 tokens |
+
+**What was built this night** (all in our own code; none changes a result except patch 17, which is more exact)
+
+1. **Qwen: one-token attention reads only the positions the model selected (patch 17).** Qwen picks 2,048
+   positions per attention layer and token, but with its 8-bit context cache the engine scanned the whole cache
+   with a mask: 1 ms per attention layer and token at 50,000 tokens. The kernel got a mode that works on the list
+   of selected rows, and the list is made in parallel. The call went from 79 / 227 / 436 us (4K / 16K / 32K rows)
+   to 41 / 48 / 50 us. Its sums are 32-bit instead of 16-bit: the error against the processor's reference result
+   fell from about 1e-6 to about 5e-9 (a first version with 16-bit sums was slightly less exact than the old
+   kernel and was not kept). All 4,064 attention tests pass on both cards. Writing at 50,600 tokens: 14.6 to
+   16.6 to 17.1 tok/s; the gain grows with the context.
+2. **Qwen survives long prompts.** The engine's "window" feature ended a 15,000-token prompt in a memory fault on
+   the AMD card (it moves memory pages that the card is still copying from). It is off in the start script now
+   (`--moe-stream-window 0`), as for DeepSeek.
+3. **DeepSeek: the GTX 1660 as a co-processor (patch 16).** Instead of all experts of three layers it holds 14
+   often-used experts of every layer and computes them while the processor computes the others: 18.2 to 18.9 to
+   19.0 to 19.6 tok/s on the rewrite test, same text. On by default in the start script (`COPROC=0` = old
+   layout). It gives nothing on Qwen (the AMD card is the slow side there) and is not used there.
+4. **"Writing memory" for both TokenWing models (patch 19).** After every prompt a reply started at about half
+   speed and needed 400 to 500 tokens to recover, because reading the prompt empties most of the AMD card's
+   expert pool and wiped the engine's record of which experts writing uses. Now the record survives a prompt, the
+   pool is refilled from it (also straight from the model file) while the card is idle, and the reply starts when
+   the pool is full (a wait of 1.4 to 2 s at the end of a prompt of more than about 1,000 new tokens). DeepSeek:
+   +4 to +12% on replies of code that follow a reply of code; the first 100 tokens are still the slow part (12
+   instead of 10 tok/s). Qwen: code after code +4 to +8%, but prose after code -7%. So it is **on for DeepSeek
+   and off for Qwen**; `WRITE_MEMORY=0` or `WRITE_MEMORY=1` in front of a start command changes that.
+5. **Measuring tools**: time marks inside a card piece (`GGML_TRACE_NODES`, patch 15), the test program prints its
+   measured error and has Qwen's matrix shapes (patch 18), `bench/ramp.py` (writing speed per 100 tokens after a
+   fresh prompt), `bench/ssdlat.py` (the SSD's latency for expert-sized reads), `bench/rocm-launch/launchbench4.cpp`.
+
+**What we learned** (so nobody measures it again)
+
+- A Qwen layer is about 100 small card steps (57 launches after the engine's own merges) and 122 MiB of weights;
+  at 2.4 us per launch and the card's memory speed that is 365 us, and the engine needs 530 to 580 us. The dense
+  kernels alone run at memory speed. So what is left on the card is the number of steps, spread evenly over the
+  layer: only a rewrite of the whole one-token layer as about 20 own kernels would give the 30 tok/s (estimate:
+  9 ms of 44 per token). Not started; an earlier merge of 400 launches gave nothing because its kernels were
+  slower than the steps they replaced.
+- A copy inside a recorded launch list costs the same as a kernel (2.4 us). Time marks cost 12 to 18 us each and
+  are not exact for single small steps.
+- The SSD (WD Blue SN5000) needs 0.5 ms for one 0.9 MiB piece and 0.9 ms for a whole Qwen expert, and no more
+  than 4.5 GiB/s in all: a missing expert costs about 1 ms (Qwen) or 2.7 ms (DeepSeek) whatever the software
+  does. Qwen waits 9 to 13 ms per token for the SSD after a fresh prompt.
+- This engine gives log-probabilities that differ by up to 1.0 for the same request twice (also before our
+  changes). A precision check of a kernel has to be made at kernel level against the processor reference
+  (`TEST_PRINT_ERR=1`), not on the whole model.
+- DeepSeek's writing does not fall with the context (15.7 tok/s after 12,400 tokens, 15.6 after 40,500).
+- Keeping the pool out of a prompt's reach (`--moe-stream-vram-lend-prompt 0`) is worse.
+
+**Open, most useful first**
+
+1. The slow first 100 tokens of a reply (both TokenWing models): keep the experts of the borrowed pool places
+   through a prompt instead of reading them back, and rank the pool for the start of a reply.
+2. Qwen at 30 tok/s: the one-token layer as about 20 own kernels (see above).
+3. Qwen at 100,000 tokens and more: the scoring of the position groups and the choice of the best 512 still grow
+   with the context (128 and 77 us per attention layer at 50,600 tokens against 67 and 35 us).
+4. Inkling: nothing new this night. Its writing is close to the card's memory speed; ideas are in §6.10.
 
 ### 6.1 Status at a glance (2026-11-28)
 
