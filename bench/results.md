@@ -1883,3 +1883,13 @@ uncensored Inkling 2 Mini is on the daily port.
 
 Check of DeepSeek on the daily build with the saved file (08:28): the first reply after the start 17.1 tok/s
 (14.4 18.3 19.4 per 100 tokens, 66% of the picks on the cards), the second 15.0.
+
+## 2026-11-30 08:32, Qwen at 50,000 tokens of context with everything of the night
+
+Daily build, start script as shipped (patch 17, writing memory on, its saved file loaded), 300-token code
+replies after fresh 50,683-token prompts: read at 487 to 492 tok/s, written at **19.5 and 19.3 tok/s** (17.0 19.6
+22.7 and 16.5 20.5 21.9 per 100 tokens; 62 to 67% of the picks on the cards). The evening before: 14.6 to 14.7
+tok/s; after patch 17 alone 16.2 to 17.1. At this context the prompt borrows the whole pool (2,114 places), and
+the wait at the prompt's end was 1.9 and 2.6 s. No failure.
+
+State at 08:36: the uncensored Inkling 2 Mini is on the daily port.

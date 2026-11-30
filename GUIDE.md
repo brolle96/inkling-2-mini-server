@@ -722,7 +722,7 @@ Each has `stop` and `status` in place of `start`. In OpenCode on the Mac: `llama
 | Model | Reads | Writes |
 |---|---|---|
 | Inkling 2 Mini uncensored (fast llama.cpp build) | 806 to 820 tok/s short, 706 to 722 at 47,700 tokens, 507 at 103,000 | 65 tok/s short, 58.7 at 47,700, 50 to 52 at 103,000. Not changed this night; on the daily port since 07:20 |
-| Qwen3.8-Flash-Next uncensored 4-bit (TokenWing) | 155 to 167 (2,400 tokens), 375 to 400 (15,400), 505 (50,600) | 22.6 on chat tasks; a 300-token reply of code after a fresh 15,500-token prompt 22.2 once two replies were written (it was 18.5); 16.6 to 17.1 at 50,600 tokens of context (it was 14.6) |
+| Qwen3.8-Flash-Next uncensored 4-bit (TokenWing) | 155 to 167 (2,400 tokens), 375 to 400 (15,400), 505 (50,600) | 22.6 on chat tasks; a 300-token reply of code after a fresh 15,500-token prompt 22.2 once two replies were written (it was 18.5); 19.3 to 19.5 after a fresh 50,700-token prompt (it was 14.6) |
 | DeepSeek V4.1 Flash Coder uncensored (TokenWing) | 160 to 180 (2,000 tokens), 230 (12,400), 195 (40,500) | 19.0 to 19.6 on a repeated 600-token rewrite; a 300-token reply of new code after a fresh 12,400-token prompt 15.2 to 16.2 once two replies were written (it was 12.5); code follow-ups in a session 16 to 17.5 |
 
 The same two tests on all three (30 Nov 07:57; `bench/ramp.py` and `bench/session_test.py`): a 300-token reply after
