@@ -721,7 +721,7 @@ Each has `stop` and `status` in place of `start`. In OpenCode on the Mac: `llama
 
 | Model | Reads | Writes |
 |---|---|---|
-| Inkling 2 Mini uncensored (fast llama.cpp build) | 820 tok/s short, 824 at 14,700 tokens, 507 at 103,000 | 64 tok/s short, 62 at 14,700, 50 to 52 at 103,000. Not changed this night |
+| Inkling 2 Mini uncensored (fast llama.cpp build) | 806 to 820 tok/s short, 706 to 722 at 47,700 tokens, 507 at 103,000 | 65 tok/s short, 58.7 at 47,700, 50 to 52 at 103,000. Not changed this night; on the daily port since 07:20 |
 | Qwen3.8-Flash-Next uncensored 4-bit (TokenWing) | 155 to 167 (2,400 tokens), 395 to 401 (15,400), 505 (50,600) | 22.6 on chat tasks; after a fresh prompt 19.8 to 21.1 over 600 tokens (15,500 tokens of context), 16.6 to 17.1 at 50,600 (it was 14.6) |
 | DeepSeek V4.1 Flash Coder uncensored (TokenWing) | 160 to 180 (2,000 tokens), 230 (12,400), 195 (40,500) | 19.0 to 19.6 on a repeated 600-token rewrite; new code after a fresh 12,400-token prompt 15.2 to 17.4 over 1,000 tokens |
 
@@ -772,6 +772,10 @@ Each has `stop` and `status` in place of `start`. In OpenCode on the Mac: `llama
   changes). A precision check of a kernel has to be made at kernel level against the processor reference
   (`TEST_PRINT_ERR=1`), not on the whole model.
 - DeepSeek's writing does not fall with the context (15.7 tok/s after 12,400 tokens, 15.6 after 40,500).
+- Inkling's writing falls with the context because of the model itself, not a kernel: 8 full-attention passes per
+  token read the whole cache (830 MB per token at 47,700 tokens), and they run at 87% of the card's memory speed.
+- In a session with the prompt cache DeepSeek writes code follow-ups at 16 to 17.5 tok/s; a switch to prose drops
+  to 11, because other experts are needed than the cards and the memory hold.
 - Keeping the pool out of a prompt's reach (`--moe-stream-vram-lend-prompt 0`) is worse.
 
 **Open, most useful first**
@@ -781,7 +785,8 @@ Each has `stop` and `status` in place of `start`. In OpenCode on the Mac: `llama
 2. Qwen at 30 tok/s: the one-token layer as about 20 own kernels (see above).
 3. Qwen at 100,000 tokens and more: the scoring of the position groups and the choice of the best 512 still grow
    with the context (128 and 77 us per attention layer at 50,600 tokens against 67 and 35 us).
-4. Inkling: nothing new this night. Its writing is close to the card's memory speed; ideas are in §6.10.
+4. Inkling: nothing new this night. Its writing is close to the card's memory speed (also at long context, see
+   above); ideas are in §6.10.
 
 ### 6.1 Status at a glance (2026-11-28)
 

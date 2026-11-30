@@ -1761,3 +1761,23 @@ for 547 experts after the 2,920-token turn).
 **The blend parameter does not rescue Qwen's prose case** (`MOE_STREAM_VF_PROMPT_SCALE`, the prompt's last tokens
 count too; 600-token replies as above): 0.5 gives 20.0 / 21.1 / 19.9 / 19.6, 1.0 gives 19.5 / 20.9 / 18.9 / 19.5,
 against 19.5 / 21.5 / 19.7 / 20.6 without it and 20.0 / 19.9 / 21.1 / 19.8 with the writing memory off. Left at 0.
+
+**Where a session's turns stand** (DeepSeek Coder, test build with the engine's timers, one chat with the prompt
+cache): after a 9,842-token first prompt 300 tokens at 16.0 tok/s (62% of the picks on the cards; processor 29.2,
+cards 41.6, SSD wait 2.5, all 61.2 ms per token); code follow-ups with 15 to 18 new prompt tokens 16.4, 17.2 and
+17.5 tok/s (63 to 66% on the cards); a one-sentence prose answer between them 11.1 tok/s (46% on the cards, SSD
+1.47%, 88.6 ms per token). So short turns are not slow by themselves; a change of the kind of text is, because it
+needs other experts than the cards and the memory hold.
+
+## 2026-11-30 07:20, the uncensored Inkling 2 Mini back on the daily port, and why its writing falls with context
+
+`/ai/models/inkling-196k start uncensored`, measured through the daily port: reads 806 to 820 tok/s (2,330
+tokens) and 706 to 722 (47,663 tokens); writes 65.0 (short) and 58.7 tok/s (47,663 tokens of context).
+
+Nothing was changed for Inkling this night. The check made with what the Qwen work taught: is its drop with
+context a kernel problem like Qwen's was? No. Inkling has 4 full-attention blocks among its 24 (5, 11, 17, 23;
+the other 20 look at the last 1,024 positions only), and two of them are in the looped range, so 8 passes per
+token read the whole context cache: keys and values of 8 heads x 128 values in 8-bit, 104 MB per pass at 47,663
+tokens, 830 MB per token. At the card's memory speed that is 1.44 ms; the measured extra time per token is
+1.66 ms. The attention is at 87% of what the card's memory can deliver, so there is nothing to win there with a
+kernel. (Qwen's case was different: its model only needs 2,048 selected positions, and the engine read all.)
