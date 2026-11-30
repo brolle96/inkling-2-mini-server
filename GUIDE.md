@@ -746,7 +746,8 @@ Each has `stop` and `status` in place of `start`. In OpenCode on the Mac: `llama
    speed and needed 400 to 500 tokens to recover, because reading the prompt empties most of the AMD card's
    expert pool and wiped the engine's record of which experts writing uses. Now the record survives a prompt, the
    pool is refilled from it (also straight from the model file) while the card is idle, and the reply starts when
-   the pool is full (a wait of 1.4 to 2 s at the end of a prompt of more than about 1,000 new tokens). DeepSeek:
+   the pool is full (a wait of 0.8 to 2 s, only after a prompt part large enough to empty 256 pool places or
+   more; a short follow-up turn does not wait). DeepSeek:
    +4 to +12% on replies of code that follow a reply of code; the first 100 tokens are still the slow part (12
    instead of 10 tok/s). Qwen: code after code +4 to +8%, but prose after code -7%. So it is **on for DeepSeek
    and off for Qwen**; `WRITE_MEMORY=0` or `WRITE_MEMORY=1` in front of a start command changes that.

@@ -1,5 +1,5 @@
 diff --git a/src/llama-moe-stream.cpp b/src/llama-moe-stream.cpp
-index 41d6408..d43957a 100644
+index 41d6408..5ea7fbd 100644
 --- a/src/llama-moe-stream.cpp
 +++ b/src/llama-moe-stream.cpp
 @@ -4438,6 +4438,7 @@ ggml_tensor * llama_moe_stream::create_pool(int32_t il, const std::string & name
@@ -32,7 +32,7 @@ index 41d6408..d43957a 100644
  }
  
  // the ids a recorded run picked: [n_tokens, n_moe, k], so that the engine can prefetch exactly what
-@@ -10245,6 +10254,23 @@ void llama_moe_stream::end_call(bool complete) {
+@@ -10245,6 +10254,26 @@ void llama_moe_stream::end_call(bool complete) {
          if (p1.vram_end_fill > 0 && complete && !vf_call_one && (decode_phase || p1_prompt_end_call) && (tail_on || !lm_lend_max_g.empty() || !lend_lent_g.empty()) && tail_refill_due &&
                  vf_fill_fn != nullptr) {
              end_fill();
@@ -41,7 +41,10 @@ index 41d6408..d43957a 100644
 +            // interrupted the card's own work (DeepSeek V4.1 Flash Coder: 60 to 70 ms of card time per word over the first 100 words
 +            // against 37 ms later). Now, with the card idle, it is one wait at the prompt's end (MOE_STREAM_WM_FILL_WAIT=0 = no wait)
 +            static const bool wm_fill_wait = !(getenv("MOE_STREAM_WM_FILL_WAIT") && atoi(getenv("MOE_STREAM_WM_FILL_WAIT")) == 0);
-+            if (wm_fill_wait && vf_wm_active() && vf_drain_fn != nullptr && !vf_jobs.empty()) {
++            // (only for a large refill - MOE_STREAM_WM_FILL_WAIT_MIN jobs, default 256: a short prompt call empties just the pool's
++            // tail, 128 to 160 places, and waiting 0.35 s for those costs a short reply more than the refill beside it does)
++            static const size_t wm_fill_wait_min = getenv("MOE_STREAM_WM_FILL_WAIT_MIN") ? (size_t) std::max(1, atoi(getenv("MOE_STREAM_WM_FILL_WAIT_MIN"))) : 256;
++            if (wm_fill_wait && vf_wm_active() && vf_drain_fn != nullptr && vf_jobs.size() >= wm_fill_wait_min) {
 +                const int64_t t_w0 = ggml_time_us();
 +                const size_t  n_j  = vf_jobs.size();
 +                (this->*vf_drain_fn)(lock);
@@ -56,7 +59,7 @@ index 41d6408..d43957a 100644
          }
          if (tt) { moe_tt("E end_fill"); }
          vf_ev_tick = false;
-@@ -10271,6 +10297,10 @@ void llama_moe_stream::end_call(bool complete) {
+@@ -10271,6 +10300,10 @@ void llama_moe_stream::end_call(bool complete) {
          ca_jobs0 = ca_jobs; ca_experts0 = ca_experts; ca_found0 = ca_found; ca_wait_us0 = ca_wait_us; ca_follow0 = ca_follow;
          ca_too_late0 = ca_too_late; ca_left0 = ca_left;
      }
@@ -67,7 +70,7 @@ index 41d6408..d43957a 100644
      if (el_on || sh_on) {
          el_at_call_end(complete);   // a give-back, the slot shares' check (mtx held)
      }
-@@ -12341,7 +12371,19 @@ int64_t llama_moe_stream::remap_needed(llama_moe_stream_layer & sl, const int32_
+@@ -12341,7 +12374,19 @@ int64_t llama_moe_stream::remap_needed(llama_moe_stream_layer & sl, const int32_
          // by them, and the reply's own 6 picks a word could not move them - 41 % of a reply's picks were held in VRAM where the
          // 24 places a layer cover about 70 %. MOE_STREAM_VF_PROMPT_RECENCY=0: the old counts
          static const bool vf_prompt_recency = !(getenv("MOE_STREAM_VF_PROMPT_RECENCY") && atoi(getenv("MOE_STREAM_VF_PROMPT_RECENCY")) == 0);
@@ -88,7 +91,7 @@ index 41d6408..d43957a 100644
              const double h_r = (double) std::max<uint32_t>(1, p1.vram_follow_recent);
              const double h_l = (double) std::max<uint32_t>(1, p1.vram_follow_longterm);
              std::vector<double> w_r(sl.n_expert, 0.0), w_l(sl.n_expert, 0.0);
-@@ -12357,10 +12399,10 @@ int64_t llama_moe_stream::remap_needed(llama_moe_stream_layer & sl, const int32_
+@@ -12357,10 +12402,10 @@ int64_t llama_moe_stream::remap_needed(llama_moe_stream_layer & sl, const int32_
                      w_l[e] += a_l;
                  }
              }
@@ -102,7 +105,7 @@ index 41d6408..d43957a 100644
              }
          } else {
          for (int64_t i = 0; i < n; i++) {
-@@ -12568,8 +12610,14 @@ int64_t llama_moe_stream::remap_needed(llama_moe_stream_layer & sl, const int32_
+@@ -12568,8 +12613,14 @@ int64_t llama_moe_stream::remap_needed(llama_moe_stream_layer & sl, const int32_
      // Policy decay: a prompt's tokens pass time like decode words, so every prompt ubatch ages the values by its own
      // length (without it, in a multi-turn chat the previous reply's experts outranked the new prompt's, which start at
      // 0). With --moe-stream-prompt-values 1 the prompt's uses also count, as decode words would (2^(-tokens to the end / W)).
@@ -118,7 +121,7 @@ index 41d6408..d43957a 100644
          for (uint32_t e = 0; e < sl.n_expert; e++) {
              sl.p1_dval[e]  = sl.p1_dval[e]*p1_decay(n_tok_outer - sl.p1_dword[e])*age;
              sl.p1_dword[e] = n_tok_outer;
-@@ -19653,6 +19701,124 @@ void llama_moe_stream::psplit_end_call() {
+@@ -19653,6 +19704,124 @@ void llama_moe_stream::psplit_end_call() {
  // --moe-stream-vram-end-fill: the rank key of an expert for the tail's fill and VRAM follow's tick - VRAM follow's counts (recent << 32 |
  // long-term), or, while the end fill runs, the call's prompt-end weight (x 16, a 2^-(distance)/128 sum) of a layer that computed it in
  // this call (0 for the others)
@@ -243,7 +246,7 @@ index 41d6408..d43957a 100644
  uint64_t llama_moe_stream::vf_key(const llama_moe_stream_layer & sl, uint32_t e) const {
      if (!vf_rank_pe) {
          return ((uint64_t) sl.vf_recent[e] << 32) | sl.vf_long[e];
-@@ -19692,7 +19858,7 @@ void llama_moe_stream::end_fill() {
+@@ -19692,7 +19861,7 @@ void llama_moe_stream::end_fill() {
      tail_refill_due    = false;
      tail_n_fill_calls += 1;
      n_end_fill        += 1;
@@ -252,7 +255,7 @@ index 41d6408..d43957a 100644
      // value 2: the tick only where it waits on the GPU with the event (one context, no test tick switch off); else the fill alone,
      // whose own fence is the first-word refill's (an event, or a device-wide wait under the engine lock when there is none)
      if (p1.vram_end_fill >= 2 && vf_tick_fn != nullptr && !vf_no_tick && vf_ev_on && n_ctx_shared == 0 && vf_ctx_be != nullptr) {
-@@ -19751,7 +19917,7 @@ void llama_moe_stream::vf_dispatch(vf_job_t * jp) {
+@@ -19751,7 +19920,7 @@ void llama_moe_stream::vf_dispatch(vf_job_t * jp) {
      if (vf_sync_copy || vf_old_order) {
          std::unique_lock<std::mutex> nolock;
          vf_copy_sync(nolock, *jp);
@@ -261,7 +264,7 @@ index 41d6408..d43957a 100644
          std::lock_guard<std::mutex> lk(vf_mtx);
          jp->queued = true;
          vf_queue.push_back(jp);
-@@ -19769,6 +19935,10 @@ int32_t llama_moe_stream::vf_fill_t(std::vector<vf_job_t *> * made_out) {
+@@ -19769,6 +19938,10 @@ int32_t llama_moe_stream::vf_fill_t(std::vector<vf_job_t *> * made_out) {
      if (!tail_on && lm_lend_max_g.empty() && lend_lent_g.empty()) {   // (places lent to a call need the fill too)
          return 0;
      }
@@ -272,7 +275,7 @@ index 41d6408..d43957a 100644
      vx_pad_clean();   // the row padding of the places other uses had: zeros before any of them, or a place before them, holds an expert again
      std::vector<vf_job_t *> local;
      std::vector<vf_job_t *> & made = made_out ? *made_out : local;
-@@ -19811,11 +19981,15 @@ int32_t llama_moe_stream::vf_fill_t(std::vector<vf_job_t *> * made_out) {
+@@ -19811,11 +19984,15 @@ int32_t llama_moe_stream::vf_fill_t(std::vector<vf_job_t *> * made_out) {
                  s = -1;   // a discardable source is locked back - or the OS took it (it left RAM)
              }
              const bool ready = s >= 0 && A.slot_state[s] == MOE_STREAM_SLOT_READY;
@@ -290,7 +293,7 @@ index 41d6408..d43957a 100644
                  vf_skip_loading += 1;
                  continue;
              }
-@@ -19834,6 +20008,10 @@ int32_t llama_moe_stream::vf_fill_t(std::vector<vf_job_t *> * made_out) {
+@@ -19834,6 +20011,10 @@ int32_t llama_moe_stream::vf_fill_t(std::vector<vf_job_t *> * made_out) {
                  A.vf_mark[s] = 1;                         // the source slot: never a victim, never written into, until the switch
                  A.vf_n_marks += 1;
                  j->marked = true;
@@ -301,7 +304,7 @@ index 41d6408..d43957a 100644
              }
              made.push_back(j.get());
              vf_jobs.push_back(std::move(j));
-@@ -20164,9 +20342,22 @@ void llama_moe_stream::vf_loop() {
+@@ -20164,9 +20345,22 @@ void llama_moe_stream::vf_loop() {
              std::this_thread::sleep_for(std::chrono::microseconds(vf_test_slow_copy_us));
          }
          auto & A = *layers[j->il];

@@ -1749,3 +1749,15 @@ context the wait does not happen.
 Both start scripts were checked on the rebuilt daily build (`build-dl-noomp`, 30 Nov 06:42; the binaries of 29
 Nov 15:48 are in `build-dl-noomp/bin.bak-2026-11-29`): DeepSeek 400-token replies 13.1 and 14.1 tok/s after
 fresh 12,400-token prompts (wait 1.38 s), Qwen 18.6 and 19.3 after 15,500-token prompts.
+
+**A session with the prompt cache** (`bench/session_test.py`: one chat of six turns, DeepSeek Coder, daily build,
+writing memory on): 9,842 new prompt tokens read at 216 tok/s and 300 tokens written at 17.2 tok/s; follow-up
+turns with 15 to 23 new prompt tokens write 120 tokens at 16.6, 52 at 16.2, and very short replies (18 and 56
+tokens) at 11.5 to 12.2; a turn that adds 2,920 prompt tokens reads them at 155 tok/s and writes at 14.4. No
+failure. A short prompt call empties only the pool's tail (128 places); waiting for that refill cost each short
+turn about 0.3 s, so the wait now applies only to a refill of 256 experts or more (in this session once, 0.8 s
+for 547 experts after the 2,920-token turn).
+
+**The blend parameter does not rescue Qwen's prose case** (`MOE_STREAM_VF_PROMPT_SCALE`, the prompt's last tokens
+count too; 600-token replies as above): 0.5 gives 20.0 / 21.1 / 19.9 / 19.6, 1.0 gives 19.5 / 20.9 / 18.9 / 19.5,
+against 19.5 / 21.5 / 19.7 / 20.6 without it and 20.0 / 19.9 / 21.1 / 19.8 with the writing memory off. Left at 0.
