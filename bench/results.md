@@ -1902,3 +1902,12 @@ and 12.8 17.2 16.7 per 100 tokens; 62 to 66% of the picks on the cards). The wai
 for 803 experts. No failure. (Without the writing memory a 300-token reply after a fresh long prompt ran at 12.5.)
 
 State at 08:44: the uncensored Inkling 2 Mini is on the daily port, and stays there.
+
+## 2026-11-30 08:45, the uncensored Inkling at 103,000 tokens of context (daily port)
+
+Read 103,065 tokens at 504 tok/s, wrote 300 tokens at 52.3 tok/s (65 at short context). The extra time per token
+is 3.74 ms; its 8 full-attention passes read 1.79 GB of keys and values per token at this context, which takes
+3.11 ms at the card's memory speed. So also here the attention runs at 83% of what the memory can deliver, and the
+drop with context is the model's own, as at 47,700 tokens. After a prompt this long the AMD card keeps some
+buffers in system memory and later reads are slower until a restart (seen on 29 Nov), so the daily model was
+restarted afterwards (08:49) and checked.
