@@ -1893,3 +1893,12 @@ tok/s; after patch 17 alone 16.2 to 17.1. At this context the prompt borrows the
 the wait at the prompt's end was 1.9 and 2.6 s. No failure.
 
 State at 08:36: the uncensored Inkling 2 Mini is on the daily port.
+
+## 2026-11-30 08:37, DeepSeek at 40,000 tokens of context with everything of the night
+
+Daily build, start script as shipped (co-processor, writing memory on, its saved file loaded), 300-token code
+replies after fresh 40,488-token prompts: read at 200 tok/s, written at **15.9 and 15.3 tok/s** (13.5 16.9 18.2
+and 12.8 17.2 16.7 per 100 tokens; 62 to 66% of the picks on the cards). The wait at the prompt's end was 1.44 s
+for 803 experts. No failure. (Without the writing memory a 300-token reply after a fresh long prompt ran at 12.5.)
+
+State at 08:44: the uncensored Inkling 2 Mini is on the daily port, and stays there.
