@@ -1840,3 +1840,24 @@ models on the test port with their start scripts (writing memory on, from the th
 Inkling has no slow start (all of it is on the cards; nothing is streamed from memory or the SSD). Its replies
 think first: with a budget of 300 tokens the test's answers were all thinking; a plain chat request through the
 daily port answers normally (checked).
+
+## 2026-11-30 08:00 to 08:12, which part of the writing memory brings what
+
+The same four 300-token code replies after fresh long prompts, daily build, start scripts.
+
+| | Reply 1 | Reply 2 | Reply 3 | Reply 4 | SSD share of picks, replies 3 and 4 |
+|---|---|---|---|---|---|
+| DeepSeek, writing memory off | 11.8 | 12.5 | 12.5 | 12.5 | 0.94 to 1.14% |
+| DeepSeek, cards' pool part only (`MOE_STREAM_WM_RELOAD=0`) | 12.2 | 13.7 | 15.5 | 15.2 | 0.83 to 1.02% |
+| DeepSeek, all of it (as shipped) | 11.4 to 12.1 | 13.7 to 14.3 | 15.2 to 15.9 | 15.5 to 16.2 | 0.52 to 0.64% |
+| Qwen, writing memory off | 17.6 | 18.3 | 18.5 | 18.7 | 1.52 to 1.55% |
+| Qwen, cards' pool part only | 18.1 | 19.9 | 20.5 | 21.1 | 1.36 to 1.45% |
+| Qwen, all of it (as shipped: up to 1,500 experts read back) | 18.0 | 19.9 | 22.2 | 22.2 | 0.99% |
+| Qwen, up to 3,000 experts read back | 18.2 | 20.4 | 22.1 | 22.5 | 0.76 to 0.80% |
+
+The pool part (counts kept, pool refilled before the reply) is most of the gain on both models. The
+system-memory part (values kept, experts read back) adds about 5 to 8% on Qwen, whose experts are small and
+often missing, and little on DeepSeek. Reading back twice as many experts lowers Qwen's SSD share further but
+not its speed; the shipped values stay.
+
+State at 08:12: the uncensored Inkling 2 Mini is on the daily port again.
