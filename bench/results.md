@@ -1816,3 +1816,11 @@ class, Rust module, Python class, Rust module), each after a fresh 15,500-token 
 (a 600-token prose reply right after code: 19.7 against 21.1 tok/s), and the wait at the end of a large prompt
 part is about 2 s. For a coding agent the gain outweighs that, so Qwen's start script now has `WRITE_MEMORY=1`
 as its default too (`WRITE_MEMORY=0 /ai/models/qwen-tokenwing start` gives the old behaviour).
+
+**Check of the shipped default on Qwen** (30 Nov 07:52, daily build, start script with the writing memory on, two
+six-turn sessions with the prompt cache, `bench/session_test.py`): no failure in 12 turns. First replies after
+12,236 and 7,143 new prompt tokens 20.1 and 22.6 tok/s, code follow-ups 17.5 to 22.3, very short or prose turns
+14.0 to 16.3, the turn that adds 3,574 prompt tokens reads them at 155 tok/s and writes at 15.8 to 16.8. The wait
+happened three times (1.5 to 1.7 s for about 1,000 experts), never on a short follow-up turn.
+
+State at 07:55: the uncensored Inkling 2 Mini is on the daily port again (`/ai/models/inkling-196k start uncensored`).
