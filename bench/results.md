@@ -1981,3 +1981,59 @@ Other findings of the morning: the gaps of about 31 ms seen 3 times per 400 toke
 produce no text chunk of their own, not stalls. The gather instructions of this processor are very slow (the
 first version with them was no faster than the plain loop). The engine's own library is built without AVX2, so
 the vector functions carry their own target attribute and are chosen at run time.
+
+## 2026-11-30 10:20 to 11:10, Inkling: where the card time of a token goes, and the step order (patch 11)
+
+One written token at 9,000 tokens of context after patch 10: 15.7 ms. About 11 ms are the 43 passes on the AMD
+card, 3.15 ms the 5 layers on the GTX 1660, the rest the output layer, the pick and the hand-over between cards.
+
+**AMD card: barriers.** A token is 2,010 steps there. Steps that do not depend on each other run together; a
+barrier ("finish everything first") separates the groups. Counted with a test switch: **1,486 barriers** per token.
+A barrier before every step (524 more) costs 0.76 ms, so about 1.45 µs each. The dumped graph
+(`bench/inkling-token/vk_levels.py`) has a longest dependency chain of **978** steps: an ideal order needs 977.
+
+**Patch 11** (`0011-vulkan-step-order-by-dependency-levels.patch`, engine commit `f593db489`) puts the steps of a
+token's graph in order of their dependency level. Which nodes form a step is taken from a recorded run of the same
+graph in the old order, so the engine's own merged steps stay as they are. Same 2,010 steps, **1,061 barriers**.
+
+| 196K context, 9,000 tokens loaded, server on the performance cores | old order | patch 11 |
+|---|---|---|
+| ms per written token, normal state (3 + 3 runs of 3 requests) | 15.77 to 15.81 | **15.48 to 15.59** |
+| tok/s | 63.3 | **64.4** |
+| the same 11 seeded requests (text, tool calls, top-5 probabilities) | hashes | the same hashes |
+
+The daily model on the new build (11:05): 64.3 to 64.5 tok/s in `quick_probe.py`, reading unchanged (818 tok/s for
+8,676 tokens). Real OpenCode task, 2 runs: wrote at **64.4 and 64.9 tok/s**, tests pass (this morning 59.0, after
+patch 10 63.1 to 63.8). Off switch: `GGML_VK_LEVEL_ORDER=0`.
+
+The gain is smaller than barriers × 1.45 µs (0.26 instead of 0.6 ms): removing a barrier between two tiny steps
+saves less than adding one between large ones. 83 barriers above the minimum are left.
+
+**A slow state, not explained.** With either order some requests take 16.0 to 16.3 ms per token instead of 15.5,
+for 20 to 40 s at a stretch. On the efficiency cores only it is always slow (16.05 to 16.29); on the performance
+cores only it still happens. The main thread uses a steady 9.2 ms of processor time per token; nothing else in the
+server is busy. Seen while measuring: the AMD card's clock moves between 1,940 and 2,430 MHz during writing
+although perf-mode asks for the top step, and the processor uses a sleep state with 1 ms wake-up time 60 to 90
+times per token (all cores counted). A run of 14 requests with both sampled caught no slow request, so there is no
+comparison yet. Tools: `mode_probe.py`, `mode_probe2.py`.
+
+**GTX 1660: its 5 layers** (`cuda_profile_patch.py`, every step waited for, so the times are high): experts
+1.28 ms per token (108 to 137 µs per step), the large matrices 1.0 ms (46 µs for 2304 → 3072 in q8_0), attention
+0.23 ms, and about 270 steps in all. It reads its weights at 110 to 220 GB/s. A plain read kernel
+(`membench.cu`) reaches 205 to 210 GB/s on a matrix of that size and 270 to 300 GB/s on 21 to 64 MB; an empty
+kernel costs 1.1 µs queued and 4.7 µs when waited for. So its steps are 20 to 60% slower than a plain read. CUDA
+graphs save only 0.1 ms per token. The card runs at its top clocks while writing (P2, 1,905 / 6,801 MHz).
+
+**Placement and memory.** AMD card at 196K: weights 11,754 MiB, context cache 3,264 + 112 MiB, work buffer for
+512-token prompt batches 741 MiB: 15.9 of 16.37 GB. Layers are 575 MiB (0 to 5, 18, 19), 584 MiB (6 to 17) and
+818 to 830 MiB (20 to 23: their experts are Q5_K and Q8_0); a token reads 63, 72 and 78 to 90 MiB of them. The
+1660 holds 18 to 22, the layers that read least per stored byte, with no loop and no full attention: the best
+choice for the memory there is. One more layer on the AMD card would save 0.37 ms per token and needs 0.58 GB;
+0.49 GB are free.
+
+Not tried: merged steps that shorten the dependency chain on the AMD card (195 copies per token, the weighted sum
+of the experts), kernels for the 1660 that read nearer to its memory speed, and everything for reading (the
+expert shader for prompt batches).
+
+State at 11:10: goal not reached. Writing 64.5 tok/s (goal 70), reading 820 tok/s (goal 1,000). The uncensored
+Inkling 2 Mini runs on the daily port with patches 10 and 11.

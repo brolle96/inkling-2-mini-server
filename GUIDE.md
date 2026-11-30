@@ -799,6 +799,60 @@ code follow-ups run at 61 to 62, 17.5 to 22.3 and 16.2 to 17.5 tok/s.
 4. Inkling: nothing new this night. Its writing is close to the card's memory speed (also at long context, see
    above); ideas are in §6.10.
 
+### 6.0d Inkling 2 Mini, 30 Nov morning: sampling and step order (where we stopped at 11:10)
+
+The owner's goal, set 30 Nov 08:50: Inkling 2 Mini at **1,000 tok/s reading and 70 tok/s writing** at real context
+sizes, no loss of accuracy or capability, faster on real OpenCode tasks, big changes in our own code first. The
+owner stopped the work at 11:00. **Not reached: writing 64.5 tok/s, reading 820 tok/s** (9,000 tokens loaded, 196K
+context). Numbers: `bench/results.md`, the two sections of 30 Nov 09:00 and 10:20.
+
+**What changed** (engine tree `/ai/llama.cpp-fusion`, branch `test-loads5`, HEAD `f593db489`; the daily build
+`build-cuda-vulkan-nomma` has both; the daily start script is unchanged):
+
+| Patch | What | Effect |
+|---|---|---|
+| 10 | The pick of a token from all probabilities (Inkling's own sampling defaults, what OpenCode gets): exp() with vectors that return the bits of the C library's expf, the sum still in token order, no 2.4 MB candidate list | default sampling 55.0 → 63.6 tok/s; same seeded output |
+| 11 | The card steps of a token in order of their dependency levels: 1,486 → 1,061 barriers for the same 2,010 steps | 15.79 → 15.53 ms per token; same seeded output |
+
+A real OpenCode task (`bench/opencode-task/oc_task.sh`) wrote at 59.0 tok/s in the morning and at 64.4 to 64.9
+with both patches. Off switches: `LLAMA_SAMPLER_DIRECT=0`, `LLAMA_SAMPLER_DIST_FAST=0`, `GGML_VK_LEVEL_ORDER=0`.
+
+**How to check them again**
+
+```bash
+cd /ai/llama.cpp-fusion && build-cuda-vulkan-nomma/bin/bench-sampler-vocab exp-all && build-cuda-vulkan-nomma/bin/bench-sampler-vocab
+```
+
+(every float against expf, then picks and probabilities against the plain loop: must end with "all picks and all
+probabilities have the same bits"). In the server: `bench/ident_probe.py` prints one hash per seeded request; the
+hashes of a fresh start must be the same with the switches off and on.
+
+**What a written token is made of now** (15.5 ms): about 11 ms the 43 passes on the AMD card, 3.15 ms the 5 layers
+on the GTX 1660, the rest output layer, pick and hand-over. For 70 tok/s it has to be 14.3 ms.
+
+**Where to continue**, in the order I would take it (the gains are my estimates, not measurements):
+
+1. **The slow state.** Some stretches of 20 to 40 s run at 16.0 to 16.3 ms per token instead of 15.5, with any
+   step order, also with the server on the performance cores. Not explained. Start with `bench/inkling-token/
+   mode_probe2.py` until it catches slow requests, and compare the AMD card's clock and the processor's sleep
+   states with fast ones. Until this is found, measure with the server pinned (`taskset -a -cp 0-11 <pid>`) and
+   several runs.
+2. **Shorter dependency chain on the AMD card.** A barrier costs about 1.45 µs and the chain is 978 steps long, so
+   only merged steps help further: the 195 copies per token (`CONT`) between the mixing step and its readers, and
+   the weighted sum of the 8 expert results (one `MUL` and 8 `ADD`). About 0.1 ms per level removed in every pass.
+3. **The GTX 1660's 5 layers** read their weights at 110 to 220 GB/s, a plain read reaches 205 to 300. Kernels of
+   our own for its matrix-times-vector steps (q8_0, and the expert steps in q8_0, Q5_K and NVFP4): perhaps 0.3 to
+   0.5 ms. To check first: llama.cpp's standard CUDA path rounds the input of such a step to 8 bits per group of
+   32 values; a kernel that keeps the input in full precision would be more exact, not less (I did not verify
+   this in the code of this tree).
+4. **Reading** was not touched: the plan was a shader for the NVFP4 experts in prompt batches (the experts were
+   40% of the reading time; the card converts NVFP4 to 16-bit floats first).
+
+Ruled out this morning: a faster top-k (off with these defaults, and slower on real logits), another layer
+placement (18 to 22 on the 1660 is the best for the memory there is: `layer_bytes.py`), moving one more layer to
+the AMD card (0.49 GB free, a layer needs 0.58), CUDA graphs (0.1 ms), the 1660's clocks (at the top while it
+works). Measuring tools and switches: `bench/inkling-token/README.md`.
+
 ### 6.1 Status at a glance (2026-11-28)
 
 | Item | State |
