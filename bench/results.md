@@ -1801,3 +1801,18 @@ second, **+24 to +30% from the third on** (12.5 to 15.2-16.2 tok/s on 300-token 
 prompt). The earlier five-task run measured mostly second replies and 1,000-token replies, where the old code
 catches up by itself, and so showed only +4 to +12%. The pool follower's swap limit (128, 32 or 8 swaps every 4
 tokens) makes no difference once the pool is full when the reply starts; it stays at 128.
+
+## 2026-11-30 07:42 to 07:50, the same clean comparison on Qwen: the writing memory goes on there too
+
+Uncensored 4-bit Qwen through its start script on the daily build, four replies of 300 tokens of code (Python
+class, Rust module, Python class, Rust module), each after a fresh 15,500-token prompt:
+
+| | Reply 1 | Reply 2 | Reply 3 | Reply 4 | Picks on the cards | First 100 tokens of replies 3 and 4 |
+|---|---|---|---|---|---|---|
+| Writing memory off | 17.6 | 18.3 | 18.5 | 18.7 | 37 to 46% | 16.8 and 16.2 tok/s |
+| Writing memory on | 18.0 | 19.9 | 22.2 | 22.2 | 37, 54, 61, 63% | 21.2 and 20.8 tok/s |
+
++9% on the second reply and **+19 to +20% from the third on**. The one case measured slower stays as it was
+(a 600-token prose reply right after code: 19.7 against 21.1 tok/s), and the wait at the end of a large prompt
+part is about 2 s. For a coding agent the gain outweighs that, so Qwen's start script now has `WRITE_MEMORY=1`
+as its default too (`WRITE_MEMORY=0 /ai/models/qwen-tokenwing start` gives the old behaviour).

@@ -16,10 +16,13 @@
 #   - the context cache is 8-bit (-ctk q8_0 -ctv q8_0), as before. A 16-bit cache is more exact but takes 2.2 GiB
 #     more of the AMD card, which leaves room for 28 instead of 45 pool experts per layer.
 #
-#   - writing memory (our patch 19) is OFF here by default: measured on this model with 600-token replies after
-#     fresh 15,500-token prompts it gave 21.5 and 20.6 against 19.9 and 19.8 tok/s on code after code (the first
-#     100 tokens 18 instead of 15), but 19.7 against 21.1 on prose after code, and it waits about 2 s at the end of
-#     a long prompt. WRITE_MEMORY=1 in front of the start command turns it on.
+#   - writing memory (WRITE_MEMORY=1, the default since 2026-11-30; our patch 19): a prompt no longer wipes the
+#     engine's record of which experts writing uses, the AMD card's pool is refilled from it at the end of a large
+#     prompt part and the reply starts when it is full (a wait of about 2 s; a short follow-up turn does not wait).
+#     300-token replies of code after fresh 15,500-token prompts: 17.6 / 18.3 / 18.5 / 18.7 tok/s without it,
+#     18.0 / 19.9 / 22.2 / 22.2 with it (nothing on the first reply after a start, +20% from the third on).
+#     One case was slower with it: a prose reply right after code, 19.7 against 21.1 tok/s (600 tokens).
+#     WRITE_MEMORY=0 in front of the start command turns it off.
 #
 #   qwen-tokenwing start     start it (takes about 30 seconds)
 #   qwen-tokenwing stop      stop it
@@ -45,7 +48,7 @@ HOST=${HOST:-0.0.0.0}
 CTX=${CTX:-196608}
 NV_LAYERS=${NV_LAYERS:-5,6}
 RAM_FREE=${RAM_FREE:-5GiB}
-WRITE_MEMORY=${WRITE_MEMORY:-0}
+WRITE_MEMORY=${WRITE_MEMORY:-1}
 LOG=$HERE/qwen-tokenwing.log
 PIDF=$HERE/qwen-tokenwing.pid
 
