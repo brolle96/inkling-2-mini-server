@@ -41,9 +41,10 @@
 # Writing memory (WRITE_MEMORY=1, the default since 2026-11-30; our patch 19): reading a prompt empties most of the
 # AMD card's expert pool and used to wipe the engine's record of which experts writing uses, so every reply started
 # at half speed. Now the record survives a prompt, the pool is refilled from it while the card is idle, and the
-# reply starts when the pool is full (a wait of about 1.4 s at the end of a prompt of more than about 1,000 new
-# tokens). 1,000-token replies of code after a reply of code and a fresh 12,400-token prompt: 15.3 to 15.6 before,
-# 15.6 to 17.4 with it; the first 100 tokens 12 instead of 10 tok/s. WRITE_MEMORY=0 turns it off.
+# reply starts when the pool is full (a wait of 0.8 to 1.5 s at the end of a large prompt part; a short follow-up
+# turn does not wait). 300-token replies after fresh 12,400-token prompts: 12.5 tok/s before; with it the first
+# reply after a start is unchanged, the second 13.7 to 14.3, from the third on 15.2 to 16.2. WRITE_MEMORY=0 turns
+# it off.
 #
 # Installed on the server as /ai/models/deepseek-tokenwing. Settings: CTX (context size), PORT, HOST, COPROC,
 # WRITE_MEMORY,

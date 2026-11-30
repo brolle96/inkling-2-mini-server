@@ -723,7 +723,7 @@ Each has `stop` and `status` in place of `start`. In OpenCode on the Mac: `llama
 |---|---|---|
 | Inkling 2 Mini uncensored (fast llama.cpp build) | 806 to 820 tok/s short, 706 to 722 at 47,700 tokens, 507 at 103,000 | 65 tok/s short, 58.7 at 47,700, 50 to 52 at 103,000. Not changed this night; on the daily port since 07:20 |
 | Qwen3.8-Flash-Next uncensored 4-bit (TokenWing) | 155 to 167 (2,400 tokens), 395 to 401 (15,400), 505 (50,600) | 22.6 on chat tasks; after a fresh prompt 19.8 to 21.1 over 600 tokens (15,500 tokens of context), 16.6 to 17.1 at 50,600 (it was 14.6) |
-| DeepSeek V4.1 Flash Coder uncensored (TokenWing) | 160 to 180 (2,000 tokens), 230 (12,400), 195 (40,500) | 19.0 to 19.6 on a repeated 600-token rewrite; new code after a fresh 12,400-token prompt 15.2 to 17.4 over 1,000 tokens |
+| DeepSeek V4.1 Flash Coder uncensored (TokenWing) | 160 to 180 (2,000 tokens), 230 (12,400), 195 (40,500) | 19.0 to 19.6 on a repeated 600-token rewrite; a 300-token reply of new code after a fresh 12,400-token prompt 15.2 to 16.2 once two replies were written (it was 12.5); code follow-ups in a session 16 to 17.5 |
 
 **What was built this night** (all in our own code; none changes a result except patch 17, which is more exact)
 
@@ -747,10 +747,12 @@ Each has `stop` and `status` in place of `start`. In OpenCode on the Mac: `llama
    expert pool and wiped the engine's record of which experts writing uses. Now the record survives a prompt, the
    pool is refilled from it (also straight from the model file) while the card is idle, and the reply starts when
    the pool is full (a wait of 0.8 to 2 s, only after a prompt part large enough to empty 256 pool places or
-   more; a short follow-up turn does not wait). DeepSeek:
-   +4 to +12% on replies of code that follow a reply of code; the first 100 tokens are still the slow part (12
-   instead of 10 tok/s). Qwen: code after code +4 to +8%, but prose after code -7%. So it is **on for DeepSeek
-   and off for Qwen**; `WRITE_MEMORY=0` or `WRITE_MEMORY=1` in front of a start command changes that.
+   more; a short follow-up turn does not wait). DeepSeek, 300-token replies after fresh 12,400-token prompts:
+   12.5 tok/s before; with it the first reply after a start is unchanged, the second 13.7 to 14.3, **from the
+   third on 15.2 to 16.2 (+24 to +30%)**, with 63% instead of 47% of the expert picks on the cards. The first 100
+   tokens are still the slowest part (13.6 instead of 10). Qwen: code after code +4 to +8%, but prose after code
+   -7%. So it is **on for DeepSeek and off for Qwen**; `WRITE_MEMORY=0` or `WRITE_MEMORY=1` in front of a start
+   command changes that.
 5. **Measuring tools**: time marks inside a card piece (`GGML_TRACE_NODES`, patch 15), the test program prints its
    measured error and has Qwen's matrix shapes (patch 18), `bench/ramp.py` (writing speed per 100 tokens after a
    fresh prompt), `bench/ssdlat.py` (the SSD's latency for expert-sized reads), `bench/rocm-launch/launchbench4.cpp`.

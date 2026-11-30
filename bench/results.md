@@ -1781,3 +1781,23 @@ token read the whole context cache: keys and values of 8 heads x 128 values in 8
 tokens, 830 MB per token. At the card's memory speed that is 1.44 ms; the measured extra time per token is
 1.66 ms. The attention is at 87% of what the card's memory can deliver, so there is nothing to win there with a
 kernel. (Qwen's case was different: its model only needs 2,048 selected positions, and the engine read all.)
+
+## 2026-11-30 07:20 to 07:45, the writing memory with some history: the clean comparison on DeepSeek
+
+DeepSeek Coder, test build with the engine's timers, four replies of 300 tokens, each after a fresh 12,400-token
+prompt (Python class, Rust module, Python class, Rust module). The first reply has nothing to remember yet.
+
+| | Reply 1 | Reply 2 | Reply 3 | Reply 4 | Picks on the cards, replies 3 and 4 | Per token, replies 3 and 4 |
+|---|---|---|---|---|---|---|
+| Writing memory off | 11.8 | 12.5 | 12.5 | 12.5 | 47% | 78 ms (processor 38, cards 51, SSD wait 4 to 5) |
+| Writing memory on, run 1 | 11.4 | 13.7 | 15.9 | 16.0 | 63 to 64% | 61 ms (processor 28, cards 42, SSD wait 4) |
+| On, run 2 (follower limit 32 swaps) | 12.0 | 14.3 | 15.2 | 16.2 | 62 to 64% | 60 to 64 ms |
+| On, run 3 (follower limit 8 swaps) | 12.1 | 14.1 | 15.5 | 15.5 | 62 to 63% | 63 ms |
+
+Per 100 tokens, reply 4: off 10.1 13.6 15.1, on 13.6 17.4 17.5.
+
+So the gain grows with what the engine has seen: nothing on the first reply after a start, +10 to +14% on the
+second, **+24 to +30% from the third on** (12.5 to 15.2-16.2 tok/s on 300-token replies after a fresh long
+prompt). The earlier five-task run measured mostly second replies and 1,000-token replies, where the old code
+catches up by itself, and so showed only +4 to +12%. The pool follower's swap limit (128, 32 or 8 swaps every 4
+tokens) makes no difference once the pool is full when the reply starts; it stays at 128.
