@@ -16345,6 +16345,14 @@ static bool ggml_vk_try_fuse_inkling2_short_conv(ggml_backend_vk_context * ctx, 
     }
 
     const bool cur_in_place = ggml_vk_same_addr(cur, dst);
+    // the recurrent state may be read in place, past and the state cell are then the same memory with the same layout.
+    // a channel reads its K - 1 past values before it stores them, so this is safe while one invocation covers a whole
+    // sequence (run == Ts); larger batches split a sequence over invocations and keep the unfused path
+    const bool past_in_place = slot_s == 0 && ggml_vk_same_addr(past, cell) &&
+        past->nb[1] == (size_t) K1 * sizeof(float) && past->nb[2] == cell->nb[1];
+    if (past_in_place && Ts > 64) {
+        return false;
+    }
     if ((cur_in_place && Ts > 64) || (!cur_in_place && ggml_vk_tensors_overlap(cur, dst, false)) ||
         (resid && !ggml_vk_same_addr(resid, dst) && ggml_vk_tensors_overlap(resid, dst, false)) ||
         ggml_vk_tensors_overlap(cell, dst, false) || (resid && ggml_vk_tensors_overlap(resid, cell, false))) {
@@ -16352,6 +16360,9 @@ static bool ggml_vk_try_fuse_inkling2_short_conv(ggml_backend_vk_context * ctx, 
     }
     for (const ggml_tensor * t : { cell, (const ggml_tensor *) dst }) {
         for (const ggml_tensor * src : { past, w, dyn }) {
+            if (past_in_place && t == cell && src == past) {
+                continue;
+            }
             if (src && ggml_vk_tensors_overlap(t, src, false)) {
                 return false;
             }
@@ -16364,7 +16375,7 @@ static bool ggml_vk_try_fuse_inkling2_short_conv(ggml_backend_vk_context * ctx, 
     ctx->num_additional_fused_ops = n - 1;
     ctx->fused_ops_write_mask |= (1ULL << (cpy_idx - i));
     ctx->fused_inkling2_mode = 5;
-    ctx->fused_inkling2_conv = { past, cur, w, dyn, resid, cell, dst, kw, (cur_in_place || Ts <= 8) ? Ts : 1, n_heads, slot_s, ch_s, seq_s, ggml_get_op_params_f32(sc, 0), ggml_get_op_params_f32(sc, 1) };
+    ctx->fused_inkling2_conv = { past, cur, w, dyn, resid, cell, dst, kw, (cur_in_place || past_in_place || Ts <= 8) ? Ts : 1, n_heads, slot_s, ch_s, seq_s, ggml_get_op_params_f32(sc, 0), ggml_get_op_params_f32(sc, 1) };
     fusion_string = "INKLING2_SHORT_CONV";
     return true;
 }
