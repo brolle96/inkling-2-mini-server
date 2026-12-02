@@ -1870,6 +1870,15 @@ int32_t llama_kv_cache_dsv4::get_comp_read_layer(int32_t il) const {
     return comp_read[il];
 }
 
+bool llama_kv_cache_dsv4::lm_ok() const {
+    for (size_t il = 0; il < comp_read.size(); ++il) {
+        if (comp_read[il] >= 0 && comp_read[il] != comp_il_src[il]) {
+            return false;   // a mirror
+        }
+    }
+    return true;
+}
+
 uint32_t llama_kv_cache_dsv4::get_n_rs_seq() const {
     return n_rs_seq;
 }
@@ -2017,9 +2026,50 @@ bool llama_kv_cache_dsv4_raw_context::apply() {
     if (!ubatches_write.empty()) {
         kv_swa->apply_ubatch(sinfos_write[i_next], ubatches_write[i_next]);
         n_kv = kv_swa->get_n_kv(sinfos_read[i_next]);
+
+        // a call of 2+ ubatches keeps this ubatch's view for a layer-major replay (a few hundred KB per ubatch)
+        if (ubatches_write.size() > 1) {
+            if (n_kv_rec.size() < ubatches_write.size()) {
+                n_kv_rec.resize(ubatches_write.size(), -1);
+                cells_rec.resize(ubatches_write.size());
+            }
+            n_kv_rec[i_next]  = (int32_t) n_kv;
+            cells_rec[i_next] = kv_swa->get_cells();
+        }
     }
+    replay = false;
 
     return res;
+}
+
+bool llama_kv_cache_dsv4_raw_context::rewind() {
+    if (ubatches_write.empty() || !ctx_base_mem || ctx_swa_mem || !ctx_base_mem->rewind()) {
+        return false;   // (an update or a full context has no ubatches to replay)
+    }
+    i_next = 0;
+    return true;
+}
+
+bool llama_kv_cache_dsv4_raw_context::reapply() {
+    // the cells already hold this ubatch (its first apply()); the graph needs the same view: the same slots (sinfos) and n_kv,
+    // the mask and the previous tokens from this ubatch's own cell records
+    if (ubatches_write.empty() || !ctx_base_mem || ctx_swa_mem || i_next >= n_kv_rec.size() || n_kv_rec[i_next] < 0) {
+        return false;
+    }
+    if (!ctx_base_mem->reapply()) {
+        return false;
+    }
+    n_kv   = (uint32_t) n_kv_rec[i_next];
+    replay = true;
+    return true;
+}
+
+size_t llama_kv_cache_dsv4_raw_context::replay_keep_bytes(size_t mask_elt) const {
+    size_t total = ctx_base_mem ? ctx_base_mem->replay_keep_bytes(mask_elt) : 0;
+    if (ubatches_write.size() > 1) {
+        total += ubatches_write.size()*(size_t) kv_swa->get_size()*kv_swa->get_n_stream()*128;   // (a cell record counted at 128 B)
+    }
+    return total;
 }
 
 llama_memory_status llama_kv_cache_dsv4_raw_context::get_status() const {
@@ -2095,12 +2145,14 @@ void llama_kv_cache_dsv4_raw_context::set_input_k_idxs(ggml_tensor * dst) const 
 }
 
 void llama_kv_cache_dsv4_raw_context::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
-    kv_swa->set_input_kq_mask(dst, ubatch, causal_attn);
+    const bool rec = replay && i_next < cells_rec.size() && !cells_rec[i_next].empty();   // a layer-major replay
+    kv_swa->set_input_kq_mask(dst, ubatch, causal_attn, rec ? &cells_rec[i_next] : nullptr);
 }
 
 void llama_kv_cache_dsv4_raw_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     GGML_ASSERT(kv_swa != nullptr);
-    kv_swa->get_prev_tokens(ubatch, n, res);
+    const bool rec = replay && i_next < cells_rec.size() && !cells_rec[i_next].empty();   // a layer-major replay
+    kv_swa->get_prev_tokens(ubatch, n, res, rec ? &cells_rec[i_next] : nullptr);
 }
 
 void llama_kv_cache_dsv4_raw_context::set_input_k_rot(ggml_tensor * dst) const {
@@ -2143,6 +2195,14 @@ bool llama_kv_cache_dsv4_comp_context::next() {
         return false;
     }
 
+    return true;
+}
+
+bool llama_kv_cache_dsv4_comp_context::rewind() {
+    if (ubatches.empty()) {
+        return false;
+    }
+    i_cur = 0;
     return true;
 }
 
@@ -2301,6 +2361,28 @@ bool llama_kv_cache_dsv4_context::apply() {
     }
 
     return res;
+}
+
+bool llama_kv_cache_dsv4_context::rewind() {
+    if (ubatches.empty() || !ctx_raw || ctx_csa_mem || !ctx_csa || !ctx_hca || !ctx_lid) {
+        return false;   // (a batch context only)
+    }
+    if (!ctx_raw->rewind() || !ctx_csa->rewind() || !ctx_hca->rewind() || !ctx_lid->rewind()) {
+        return false;
+    }
+    i_next = 0;
+    return true;
+}
+
+bool llama_kv_cache_dsv4_context::reapply() {
+    if (ubatches.empty() || !ctx_raw || ctx_csa_mem) {
+        return false;
+    }
+    return ctx_raw->reapply();
+}
+
+size_t llama_kv_cache_dsv4_context::replay_keep_bytes(size_t mask_elt) const {
+    return ctx_raw ? ctx_raw->replay_keep_bytes(mask_elt) : 0;
 }
 
 llama_memory_status llama_kv_cache_dsv4_context::get_status() const {

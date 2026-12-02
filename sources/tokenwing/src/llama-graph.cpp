@@ -1020,6 +1020,19 @@ static void dsv4_build_comp_inputs(
     }
 }
 
+int64_t llama_lm_inj_rows(llm_arch arch, const llama_hparams & hparams) {
+    const int64_t hc = std::max<int64_t>(1, hparams.dsv4_hc_mult);
+    if (arch == LLM_ARCH_DEEPSEEK41) {
+        return hc + hc*hc + hc + (int64_t) hparams.indexer_top_k +
+               (hparams.dsv41_cand_src >= 0 ? (int64_t) hparams.dsv41_cand_topk_blocks : 0);
+    }
+    return hc;
+}
+
+bool llama_lm_inj_always(llm_arch arch) {
+    return arch == LLM_ARCH_DEEPSEEK41;
+}
+
 void llm_graph_input_dsv4_raw::set_input(const llama_ubatch * ubatch) {
     if (self_k_idxs && self_k_idxs->buffer) {
         mctx->set_input_k_idxs(self_k_idxs);
@@ -1029,7 +1042,7 @@ void llm_graph_input_dsv4_raw::set_input(const llama_ubatch * ubatch) {
         mctx->set_input_kq_mask(self_kq_mask, ubatch, cparams.causal_attn);
     }
 
-    if (self_k_rot) {
+    if (self_k_rot && self_k_rot->buffer) {   // (a layer-major group graph may not use it)
         mctx->set_input_k_rot(self_k_rot);
     }
 }

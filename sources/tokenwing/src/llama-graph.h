@@ -787,6 +787,13 @@ class llm_graph_result;
 
 struct llama_moe_stream;
 
+// The rows of a layer-major call's lm_inj tensor (llm_graph_params), per token: the FFN combine's inject weights of a model with
+// hyper-connection streams (hc). DeepSeek-V4.1 keeps there everything one layer hands the next (models/deepseek41.cpp): its FFN
+// mix's post gates and combine matrix, the pre weights for the next layer, the index source's top-k and the candidate blocks -
+// and its group graphs read / write them whether the call's experts are split off or not (llama_lm_inj_always)
+int64_t llama_lm_inj_rows(llm_arch arch, const llama_hparams & hparams);
+bool    llama_lm_inj_always(llm_arch arch);
+
 struct llm_graph_params {
     llm_arch arch = LLM_ARCH_UNKNOWN;
 

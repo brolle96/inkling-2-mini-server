@@ -1405,6 +1405,12 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
         ggml_tensor * cand_sel    = nullptr; // candidate blocks of the candidate source layer
         int64_t       cand_n_comp = 0;       // compressed rows the candidate source scored
 
+        // Layer-major group graphs (llm_graph_params lm_*, see the graph constructor): the call's hand-over rows (null in a
+        // whole graph), whether this graph writes them (every group but the last) and the group's first layer
+        ggml_tensor * lm_inj = nullptr;
+        bool          lm_wr  = false;
+        int           lm_b   = 0;
+
         // sparse path (LLAMA_DSV41_SPARSE=0 disables): fused indexer, FA bounded to window + top-k, decode gather
         bool sparse = true;
         // gather path, shared by layers with the same top-k: selected K rows per (storage layer, top-k source),

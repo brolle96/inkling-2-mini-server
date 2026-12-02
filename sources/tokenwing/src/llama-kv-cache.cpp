@@ -1867,7 +1867,8 @@ bool llama_kv_cache::has_cell_ext() const {
     return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
 }
 
-void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
+void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res,
+                                     const std::vector<llama_kv_cells> * cells) const {
     const uint32_t n_tokens = ubatch.n_tokens;
 
     res.clear();
@@ -1921,7 +1922,7 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
                 continue;
             }
 
-            res[i*n + j] = v_cells[seq_to_stream[seq_id]].seq_pos_tok_le(seq_id, p);
+            res[i*n + j] = (cells ? *cells : v_cells)[seq_to_stream[seq_id]].seq_pos_tok_le(seq_id, p);
         }
     }
 }

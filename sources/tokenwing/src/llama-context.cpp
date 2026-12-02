@@ -12,6 +12,7 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
+#include "llama-kv-cache-dsv4.h"
 #include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -138,27 +139,31 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
 };
 // The model graphs that can build a layer range for --moe-stream-layer-major (llm_graph_params lm_*): Ling-3.0
 // (bailingmoe3.cpp), Flint (flint.cpp) and qwen4exp (qwen4exp.cpp). Flint's sliding-window cache replays an earlier ubatch with
-// that ubatch's own cell records (llama_kv_cache_context::cells_rec); qwen4exp's hybrid-idx memory replays its k-pool layout prefixes
+// that ubatch's own cell records (llama_kv_cache_context::cells_rec); qwen4exp's hybrid-idx memory replays its k-pool layout prefixes.
+// DeepSeek-V4.1 (deepseek41.cpp): its window cache replays like Flint's (llama_kv_cache_dsv4_raw_context), and what one layer hands
+// the next (hyper-connection weights, the indexer's top-k, the candidate blocks) lives in the call's lm_inj rows (llama_lm_inj_rows)
 static bool llama_arch_layer_major(llm_arch arch) {
-    return arch == LLM_ARCH_BAILINGMOE3 || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_QWEN4EXP;
+    return arch == LLM_ARCH_BAILINGMOE3 || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_DEEPSEEK41;
 }
 
-static std::vector<int64_t> lm_call_bytes_per_tok(const llama_hparams & hp, bool split = true) {
+static std::vector<int64_t> lm_call_bytes_per_tok(const llama_model & model, bool split = true) {
+    const auto & hp = model.hparams;
     const int64_t hc  = std::max<int64_t>(1, hp.dsv4_hc_mult);
     const int64_t big = (int64_t) hp.n_embd * 4;
     const int64_t sm  = (int64_t) hp.n_expert_used() * 4;
+    const int64_t inj = llama_lm_inj_rows(model.arch, hp) * 4;
     if (!split) {
-        return { hc * big };
+        return llama_lm_inj_always(model.arch) ? std::vector<int64_t>{ hc * big, inj } : std::vector<int64_t>{ hc * big };
     }
     if (hc > 1) {
-        return { hc * big, big, big, hc * 4, sm, sm };
+        return { hc * big, big, big, inj, sm, sm };
     }
     return { big, big, sm, sm };
 }
 
-static int64_t lm_call_bytes_sum(const llama_hparams & hp, bool split = true) {
+static int64_t lm_call_bytes_sum(const llama_model & model, bool split = true) {
     int64_t s = 0;
-    for (int64_t b : lm_call_bytes_per_tok(hp, split)) {
+    for (int64_t b : lm_call_bytes_per_tok(model, split)) {
         s += b;
     }
     return s;
@@ -699,8 +704,8 @@ llama_context::llama_context(
             // free VRAM alone (with no cap, a prompt over ~5k tokens failed that allocation with a 131k context on a 6 GB card)
             const bool lm_gpu_own = !ms->lm_lend_on() && gdev != nullptr && ggml_backend_dev_type(model.dev_layer(0)) != GGML_BACKEND_DEVICE_TYPE_CPU;
             if (ms->p1.layer_major && cparams.n_batch > cparams.n_ubatch && llama_arch_layer_major(model.arch) && (ms->lm_lend_on() || lm_gpu_own)) {
-                const auto    bpt       = lm_call_bytes_per_tok(model.hparams);
-                const int64_t bpt_total = lm_call_bytes_sum(model.hparams);
+                const auto    bpt       = lm_call_bytes_per_tok(model);
+                const int64_t bpt_total = lm_call_bytes_sum(model);
                 size_t vfree = 0, vtot = 0;
                 // (the own buffer is made on layer 0's device - with several GPUs maybe not the VRAM pool's)
                 ggml_backend_dev_memory(lm_gpu_own ? model.dev_layer(0) : gdev, &vfree, &vtot);
@@ -2649,6 +2654,15 @@ bool llama_context::lm_layer_major_ok(uint32_t n_tokens_all) {
             cparams.embeddings_layer_inp.end()) {   // a draft (EAGLE3 / DFlash) reading layer inputs: a group graph has only its own
         return false;
     }
+    if (model.arch == LLM_ARCH_DEEPSEEK41 && !static_cast<const llama_kv_cache_dsv4 *>(memory.get())->lm_ok()) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            fprintf(stderr, "%s: layer-major: off for this model - its layers are split over devices, so compressed-KV mirrors are fed "
+                    "inside one whole graph (put every layer on one device: -ts 1,0)\n", __func__);
+        }
+        return false;
+    }
     int n_seq = 0;   // several sequences in one call (llama-server -np 2+): not tested yet
     for (int s = 0; s < (int) cparams.n_seq_max && s < LLAMA_MAX_SEQ; ++s) {
         n_seq += balloc->seq_pos_min(s) >= 0 ? 1 : 0;
@@ -2667,11 +2681,10 @@ bool llama_context::lm_layer_major_ok(uint32_t n_tokens_all) {
 //      back 11 slots per layer).
 // An upper bound of each; 0 for a decode call (the caller).
 int64_t llama_context::rg_call_need(uint32_t n_tokens_all, const llama_memory_context_i & mctx) {
-    const auto & hparams = model.hparams;
     const size_t elt = cparams.flash_attn ? 2 : 4;   // the mask's element (build_attn_inp_kq_mask)
     int64_t need = 0;
     if (lm_layer_major_ok(n_tokens_all) && ggml_backend_dev_type(model.dev_layer(0)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-        need += (int64_t) n_tokens_all * lm_call_bytes_sum(hparams, !lm_group_test());
+        need += (int64_t) n_tokens_all * lm_call_bytes_sum(model, !lm_group_test());
     }
     need += (int64_t) mctx.replay_keep_bytes(elt);
     if (backend_cpu != nullptr && ggml_backend_sched_get_buffer_type(sched.get(), backend_cpu) == ggml_backend_cpu_buffer_type()) {
@@ -3257,7 +3270,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // or a state; else the call runs as it is (the pool gives way, never a failure)
     if (auto * ms = ctx_moe_stream(); lm_on && !lm_force_off && ms && ms->lend_owner == this && ms->lend_on && ms->lm_lend_on()) {
         const int64_t kv0 = (int64_t) balloc->get_batch().pos[0];
-        const int64_t t_fit = ms->lm_lend_max_tokens(lm_call_bytes_per_tok(model.hparams), kv0)/cparams.n_ubatch*cparams.n_ubatch;
+        const int64_t t_fit = ms->lm_lend_max_tokens(lm_call_bytes_per_tok(model), kv0)/cparams.n_ubatch*cparams.n_ubatch;
         if (t_fit >= (int64_t) cparams.n_ubatch && t_fit < (int64_t) n_tokens_all) {
             bool ok = true;
             for (int64_t i = 0; i < t_fit && ok; i++) {
@@ -3392,13 +3405,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 lm_x   = ggml_new_tensor_2d(lm_hctx.get(), GGML_TYPE_F32, hparams.n_embd, n_tokens_all);
                 if (hc > 1) {
                     lm_moe = ggml_new_tensor_2d(lm_hctx.get(), GGML_TYPE_F32, hparams.n_embd, n_tokens_all);
-                    lm_inj = ggml_new_tensor_2d(lm_hctx.get(), GGML_TYPE_F32, hc, n_tokens_all);
+                    lm_inj = ggml_new_tensor_2d(lm_hctx.get(), GGML_TYPE_F32, llama_lm_inj_rows(model.arch, hparams), n_tokens_all);
                     ggml_set_name(lm_moe, "lm_moe_out");
                     ggml_set_name(lm_inj, "lm_hc_inject");
                 }
                 lm_ids = ggml_new_tensor_2d(lm_hctx.get(), GGML_TYPE_I32, k, n_tokens_all);
                 lm_w   = ggml_new_tensor_2d(lm_hctx.get(), GGML_TYPE_F32, k, n_tokens_all);
                 ggml_set_name(lm_x, "lm_expert_in"); ggml_set_name(lm_ids, "lm_ids"); ggml_set_name(lm_w, "lm_weights");
+            }
+            if (!lm_inj && hc > 1 && llama_lm_inj_always(model.arch)) {   // (what one layer hands the next: whole-layer groups too)
+                lm_inj = ggml_new_tensor_2d(lm_hctx.get(), GGML_TYPE_F32, llama_lm_inj_rows(model.arch, hparams), n_tokens_all);
+                ggml_set_name(lm_inj, "lm_hc_inject");
             }
             const auto lm_all_tensors = [&]() {
                 return std::array<ggml_tensor *, 6>{ lm_hid, lm_x, lm_moe, lm_inj, lm_ids, lm_w };
@@ -4532,7 +4549,7 @@ void llama_context::lm_measure_expert_graph() {
             ggml_tensor * hid = ggml_new_tensor_2d(hctx.get(), GGML_TYPE_F32, hp.n_embd*hc, T);
             ggml_tensor * x   = ggml_new_tensor_2d(hctx.get(), GGML_TYPE_F32, hp.n_embd, T);
             ggml_tensor * moe = hc > 1 ? ggml_new_tensor_2d(hctx.get(), GGML_TYPE_F32, hp.n_embd, T) : nullptr;
-            ggml_tensor * inj = hc > 1 ? ggml_new_tensor_2d(hctx.get(), GGML_TYPE_F32, hc, T) : nullptr;
+            ggml_tensor * inj = hc > 1 ? ggml_new_tensor_2d(hctx.get(), GGML_TYPE_F32, llama_lm_inj_rows(model.arch, hp), T) : nullptr;
             ggml_tensor * ids = ggml_new_tensor_2d(hctx.get(), GGML_TYPE_I32, k, T);
             ggml_tensor * wt  = ggml_new_tensor_2d(hctx.get(), GGML_TYPE_F32, k, T);
             llama_batch_allocr balloc_x(hp.n_pos_per_embd());
@@ -4620,7 +4637,8 @@ bool llama_context::lend_lm_graphs(const llama_memory_context_i * mctx, const st
     ggml_tensor * hid = ggml_new_tensor_2d(hctx.get(), GGML_TYPE_F32, hp.n_embd*hc, R);
     ggml_tensor * x   = split ? ggml_new_tensor_2d(hctx.get(), GGML_TYPE_F32, hp.n_embd, R) : nullptr;
     ggml_tensor * moe = split && hc > 1 ? ggml_new_tensor_2d(hctx.get(), GGML_TYPE_F32, hp.n_embd, R) : nullptr;
-    ggml_tensor * inj = split && hc > 1 ? ggml_new_tensor_2d(hctx.get(), GGML_TYPE_F32, hc, R) : nullptr;
+    ggml_tensor * inj = (split || llama_lm_inj_always(model.arch)) && hc > 1 ?
+                        ggml_new_tensor_2d(hctx.get(), GGML_TYPE_F32, llama_lm_inj_rows(model.arch, hp), R) : nullptr;
     ggml_tensor * ids = split ? ggml_new_tensor_2d(hctx.get(), GGML_TYPE_I32, k, R) : nullptr;
     ggml_tensor * w   = split ? ggml_new_tensor_2d(hctx.get(), GGML_TYPE_F32, k, R) : nullptr;
     for (ggml_tensor * t : { hid, x, moe, inj, ids, w }) {
@@ -4631,7 +4649,7 @@ bool llama_context::lend_lm_graphs(const llama_memory_context_i * mctx, const st
     }
     const auto save = std::make_tuple(lm_il0, lm_il1, lm_phase, lm_row0, lm_hid, lm_x, lm_moe, lm_inj, lm_ids, lm_w, lm_reapply);
     const int32_t n_outputs_save = n_outputs;
-    std::set<std::array<int, 5>> kinds;
+    std::set<std::array<int, 6>> kinds;
     int first_streamed = -1;
     bool ok = true;
     for (int il = 0; il < (int) hp.n_layer() && ok; il++) {
@@ -4639,7 +4657,11 @@ bool llama_context::lend_lm_graphs(const llama_memory_context_i * mctx, const st
         if (ph == 1 && first_streamed < 0) {
             first_streamed = il;
         }
-        if (!kinds.insert({ ph, hp.is_swa(il) ? 1 : 0, hp.is_recr(il) ? 1 : 0, (uint32_t) il < hp.n_layer_dense_lead ? 1 : 0, hp.is_ple(il) ? 1 : 0 }).second) {
+        // (DeepSeek-V4.1: a layer's graph also differs by its compressed attention - the ratio, a kv / index / candidate source)
+        const int k41 = model.arch != LLM_ARCH_DEEPSEEK41 ? 0 :
+                        (int) hp.dsv4_compress_ratios[il] | (hp.dsv41_kv_src[il] == il ? 4 : 0) | (hp.dsv41_topk_src[il] == il ? 8 : 0) |
+                        (hp.dsv41_cand_src == il ? 16 : 0) | (hp.dsv41_cand_src >= 0 && il > hp.dsv41_cand_src ? 32 : 0);
+        if (!kinds.insert({ ph, hp.is_swa(il) ? 1 : 0, hp.is_recr(il) ? 1 : 0, (uint32_t) il < hp.n_layer_dense_lead ? 1 : 0, hp.is_ple(il) ? 1 : 0, k41 }).second) {
             continue;
         }
         lm_il0 = il; lm_il1 = il + 1; lm_phase = ph; lm_row0 = R - ub; lm_reapply = il > 0;
@@ -5074,7 +5096,7 @@ llm_graph_params llama_context::graph_params(
     p.lm_phase = lm_phase;
     p.lm_x     = lm_phase != 0 ? lm_x   : nullptr;
     p.lm_moe   = lm_phase != 0 ? lm_moe : nullptr;
-    p.lm_inj   = lm_phase != 0 ? lm_inj : nullptr;
+    p.lm_inj   = lm_phase != 0 || (llama_lm_inj_always(model.arch) && p.lm_hid != nullptr) ? lm_inj : nullptr;
     p.lm_ids   = lm_phase != 0 ? lm_ids : nullptr;
     p.lm_w     = lm_phase != 0 ? lm_w   : nullptr;
     p.lm_chunk = cparams.n_ubatch;

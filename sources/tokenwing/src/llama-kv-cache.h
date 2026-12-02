@@ -260,7 +260,9 @@ public:
     //   pos: 0 1 2 2 2 5
     //   prev, n=2: A -> [NULL, NULL], B -> [NULL, A], 3rd X -> [X, X], C -> [X, X]
     // note: used by n-gram input embeddings
-    void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+    // cells != nullptr: from these cell records instead of the live ones (a layer-major replay, as set_input_kq_mask)
+    void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res,
+                         const std::vector<llama_kv_cells> * cells = nullptr) const;
 
 private:
     const llama_model & model;

@@ -153,6 +153,11 @@ public:
     // layer whose compressed-KV storage `il` reads, -1 = no compressed KV
     int32_t get_comp_read_layer(int32_t il) const;
 
+    // Layer-major prompts (--moe-stream-layer-major 1) build one layer per graph. A mirror is fed with its source's new rows
+    // inside one graph, so such a call needs every compressed layer to read its kv source's own storage (no mirrors: all the
+    // compressed layers on one device)
+    bool lm_ok() const;
+
     uint32_t get_n_rs_seq() const;
     const std::vector<uint32_t> & get_rs_idx() const;
     void reset_rs_idx_for_ubatches(const std::vector<llama_ubatch> & ubatches);
@@ -209,6 +214,11 @@ public:
     bool next() override;
     bool apply() override;
 
+    // Layer-major prompts: back to the first ubatch / set the current ubatch up again as its first apply() left it
+    bool rewind()  override;
+    bool reapply() override;
+    size_t replay_keep_bytes(size_t mask_elt) const override;
+
     llama_memory_status get_status() const override;
     const llama_ubatch & get_ubatch() const override;
 
@@ -243,6 +253,15 @@ private:
 
     uint32_t n_kv = 0;
 
+    // Layer-major prompts. The window cache reuses a cell once its position has left the window, so after the first layer has
+    // run every ubatch of a call the cells hold later ubatches' positions and tokens. A later layer that replays an earlier ubatch
+    // still finds that ubatch's K rows of its own layer in the cells (no later ubatch has written this layer yet), but the mask
+    // and the Engram's previous tokens must come from the cell records as that ubatch's first apply() left them: kept here per
+    // ubatch (a call of 2+ ubatches only), with the n_kv of that apply
+    std::vector<int32_t> n_kv_rec;
+    std::vector<std::vector<llama_kv_cells>> cells_rec;
+    bool replay = false;
+
     const llama_memory_status status;
 };
 
@@ -260,6 +279,7 @@ public:
             std::vector<llama_ubatch> ubatches);
 
     bool next();
+    bool rewind();   // layer-major prompts: back to the first ubatch (the rows and the plans are per ubatch, nothing else to replay)
 
     uint32_t get_n_kv() const;
 
@@ -361,6 +381,12 @@ public:
 
     bool next()  override;
     bool apply() override;
+
+    // Layer-major prompts (--moe-stream-layer-major 1). The compressor state and the compressed rows are per layer and written
+    // by the graph in ubatch order, the plans are per ubatch: a replay needs only the window cache's view (the raw context)
+    bool rewind()  override;
+    bool reapply() override;
+    size_t replay_keep_bytes(size_t mask_elt) const override;
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;

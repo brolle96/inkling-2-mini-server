@@ -20,6 +20,59 @@ static bool dsv41_env_on(const char * name) {
     return !v || atoi(v) != 0;
 }
 
+// Layer-major prompts (--moe-stream-layer-major 1, llm_graph_params lm_*): a graph holds the layers [lm_il0, lm_il1) of one
+// ubatch, or the experts of one streamed layer for the whole call. What a layer hands the next one lives per token in the rows of
+// params.lm_inj (llama_lm_inj_rows), all F32:
+//   post [hc]                the FFN hyper-connection mix's post gates  } lm_phase 1 -> the layer's expert graph (lm_phase 2),
+//   comb [hc*hc]             its combine matrix                         } which runs the FFN's build_hc_post per chunk
+//   pre  [hc]                that mix's pre weights: the next layer's attention collapses the streams with them (pre_prev)
+//   topk [indexer_top_k]     the latest index source's top-k rows; a ubatch uses the first min(n_comp, top_k) of them
+//   cand [cand_topk_blocks]  the candidate source's blocks; a ubatch uses the first min(n_blk, top-k blocks) of them
+// Row and block ids are exact in F32 (below 2^24).
+namespace {
+struct dsv41_lm_rows {
+    int64_t post, comb, pre, topk, cand, n;
+
+    explicit dsv41_lm_rows(const llama_hparams & hp) {
+        const int64_t hc = hp.dsv4_hc_mult;
+        post = 0;
+        comb = post + hc;
+        pre  = comb + hc*hc;
+        topk = pre  + hc;
+        cand = topk + (int64_t) hp.indexer_top_k;
+        n    = cand + (hp.dsv41_cand_src >= 0 ? (int64_t) hp.dsv41_cand_topk_blocks : 0);
+    }
+};
+}
+
+// Rows [row0, row0 + n_rows) of the tokens [tok0, tok0 + n_tok) of a layer-major call tensor t, as a contiguous copy. It is read
+// where it is built: before any later node of this graph writes those rows
+static ggml_tensor * dsv41_lm_read(ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * t,
+        int64_t row0, int64_t n_rows, int64_t tok0, int64_t n_tok) {
+    GGML_ASSERT(row0 + n_rows <= t->ne[0] && tok0 + n_tok <= t->ne[1]);
+    ggml_tensor * v = ggml_view_2d(ctx, t, n_rows, n_tok, t->nb[1], tok0*t->nb[1] + row0*t->nb[0]);
+    v = ggml_cont(ctx, v);
+    ggml_build_forward_expand(gf, v);
+    return v;
+}
+
+// src (n_tok columns of any shape and type) into the rows from row0 of the tokens [tok0, tok0 + n_tok) of t
+static void dsv41_lm_write(ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * t, ggml_tensor * src,
+        int64_t row0, int64_t tok0, int64_t n_tok) {
+    GGML_ASSERT(ggml_nelements(src) % n_tok == 0);
+    const int64_t n_rows = ggml_nelements(src)/n_tok;
+    GGML_ASSERT(row0 + n_rows <= t->ne[0] && tok0 + n_tok <= t->ne[1]);
+    if (!ggml_is_contiguous(src)) {
+        src = ggml_cont(ctx, src);
+    }
+    if (src->type != GGML_TYPE_F32) {
+        src = ggml_cast(ctx, src, GGML_TYPE_F32);
+    }
+    src = ggml_reshape_2d(ctx, src, n_rows, n_tok);
+    ggml_tensor * dst = ggml_view_2d(ctx, t, n_rows, n_tok, t->nb[1], tok0*t->nb[1] + row0*t->nb[0]);
+    ggml_build_forward_expand(gf, ggml_cpy(ctx, src, dst));
+}
+
 void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
     llama_model_deepseek4::load_arch_hparams(ml);
 
@@ -287,6 +340,7 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     std::vector<ggml_tensor *> engram_ids;
+    std::vector<int> engram_e;              // the Engram module of each (a layer-major group graph holds some layers only)
     ggml_tensor * engram_keep = nullptr;    // 0 for embedding (image) tokens; only in mixed ubatches
     ggml_tensor * cand_pin = nullptr;
     bool cand_csa = false;
@@ -309,7 +363,7 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
         std::vector<std::vector<int32_t>> ids(engram_ids.size());
         std::vector<int32_t> all;
         for (size_t e = 0; e < engram_ids.size(); ++e) {
-            model.engram_hash((int) e, *ubatch, prev, ids[e]);
+            model.engram_hash(engram_e[e], *ubatch, prev, ids[e]);
             all.insert(all.end(), ids[e].begin(), ids[e].end());
         }
         if (model.can_prefetch.count(model.per_layer_tok_embd)) {
@@ -554,6 +608,16 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 std::max({ (n_tok + 63)/64, (INT64_C(1) << 26)/(n_idx_head*n_comp*n_stream), INT64_C(1) });
 
             const int32_t cand_src = hparams.dsv41_cand_src;
+            if (lm_inj && cand_src >= 0 && cand_src < lm_b && !cand_sel) {
+                // layer-major: the candidate source ran in an earlier graph of this ubatch. It picked blocks there: its compressed
+                // mask is this layer's (the same ratio and plan)
+                const int64_t n_blk0 = (n_comp + hparams.dsv41_cand_block_size - 1)/hparams.dsv41_cand_block_size;
+                const int64_t k_b    = std::min<int64_t>(hparams.dsv41_cand_topk_blocks, n_blk0);
+                cand_sel = ggml_cast(ctx0, dsv41_lm_read(ctx0, gf, lm_inj, dsv41_lm_rows(hparams).cand, k_b, lm_row0, nt), GGML_TYPE_I32);
+                cand_sel = ggml_reshape_4d(ctx0, cand_sel, k_b, n_tok, 1, n_stream);
+                cb(cand_sel, "cand_sel_lm", il);
+                cand_n_comp = n_comp;
+            }
             const bool    pick_blk = cand_src == il && cand_pin;              // level one: pick the candidate blocks
             const bool    use_blk  = cand_src >= 0 && cand_src < il && cand_sel; // level two: score inside them
             const int64_t bs       = hparams.dsv41_cand_block_size;
@@ -624,10 +688,23 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             if (pick_blk) {
                 cand_sel    = join(parts_sel);
                 cand_n_comp = n_comp;
+                if (lm_wr) {   // layer-major: for the index sources in later graphs of this ubatch
+                    dsv41_lm_write(ctx0, gf, lm_inj, cand_sel, dsv41_lm_rows(hparams).cand, lm_row0, nt);
+                }
             }
             top_k = ggml_cont(ctx0, join(parts_top_k));
             cb(top_k, "idx_top_k", il);
             topk_of[il] = top_k;
+            if (lm_wr) {   // layer-major: for the layers in later graphs of this ubatch that use this source
+                dsv41_lm_write(ctx0, gf, lm_inj, top_k, dsv41_lm_rows(hparams).topk, lm_row0, nt);
+            }
+        } else if (!top_k && lm_inj && hparams.dsv41_topk_src[il] < lm_b) {
+            // layer-major: the index source ran in an earlier graph of this ubatch
+            const int64_t k_sel = std::min<int64_t>(n_comp, hparams.indexer_top_k);
+            top_k = ggml_cast(ctx0, dsv41_lm_read(ctx0, gf, lm_inj, dsv41_lm_rows(hparams).topk, k_sel, lm_row0, nt), GGML_TYPE_I32);
+            top_k = ggml_reshape_4d(ctx0, top_k, k_sel, nt/n_stream, 1, n_stream);
+            cb(top_k, "idx_top_k_lm", il);
+            topk_of[hparams.dsv41_topk_src[il]] = top_k;
         }
         GGML_ASSERT(top_k && "DeepSeek-V4.1: top-k source layer produced no top-k");
 
@@ -775,66 +852,145 @@ llama_model_deepseek41::graph::graph(const llama_model & model_base, const llm_g
     topk_of.assign(n_layer, nullptr);
     comp_row_of.assign(n_layer, nullptr);
 
+    const int64_t hc = hparams.dsv4_hc_mult;
+    const dsv41_lm_rows lmr(hparams);
+
+    // Layer-major, lm_phase 2: the expert graph of streamed layer lm_il0 for the whole call. build_moe_ffn sums the waves and the
+    // VRAM pass into params.lm_moe [n_embd, T] in chunks of lm_chunk tokens; each chunk then adds its shared expert and runs the
+    // FFN's build_hc_post on the residual in params.lm_hid [n_embd*hc, T], with the post gates and the combine matrix that
+    // lm_phase 1 left in params.lm_inj - the single-pass order
+    if (params.lm_phase == 2) {
+        const int il = params.lm_il0;
+        const auto & layer = model.layers[il];
+        GGML_ASSERT(params.lm_hid && params.lm_x && params.lm_moe && params.lm_inj && params.lm_ids && params.lm_w);
+        GGML_ASSERT(params.lm_inj->ne[0] == lmr.n);
+        build_moe_ffn(params.lm_x,
+                layer.ffn_gate_inp,
+                layer.ffn_up_exps,
+                layer.ffn_gate_exps,
+                layer.ffn_down_exps,
+                nullptr,
+                n_expert, hparams.n_expert_used(),
+                LLM_FFN_SILU, hparams.expert_weights_norm && hparams.n_expert_used() > 1,
+                hparams.expert_weights_scale,
+                (llama_expert_gating_func_type) hparams.expert_gating_func,
+                il);
+        const int64_t T  = params.lm_x->ne[1];
+        const int64_t ch = params.lm_chunk > 0 ? params.lm_chunk : T;
+        GGML_ASSERT((int64_t) lm_moe_chunks.size() == (T + ch - 1)/ch);
+        for (size_t c = 0; c < lm_moe_chunks.size(); ++c) {
+            const int64_t c0 = (int64_t) c*ch;
+            const int64_t nc = std::min(ch, T - c0);
+            ggml_tensor * moe_c = lm_moe_chunks[c];
+            GGML_ASSERT(moe_c != nullptr);
+            ggml_tensor * x_c = ggml_view_2d(ctx0, params.lm_x, n_embd, nc, params.lm_x->nb[1], c0*params.lm_x->nb[1]);
+            ggml_tensor * sh_c = build_ffn(x_c,
+                    layer.ffn_up_shexp, nullptr, nullptr,
+                    layer.ffn_gate_shexp, nullptr, nullptr,
+                    layer.ffn_down_shexp, nullptr, nullptr,
+                    nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+            ggml_tensor * out_c = ggml_add(ctx0, moe_c, sh_c);
+            ggml_tensor * h_dst = ggml_view_2d(ctx0, params.lm_hid, n_embd*hc, nc, params.lm_hid->nb[1], c0*params.lm_hid->nb[1]);
+            ggml_tensor * res_c = ggml_reshape_3d(ctx0, h_dst, n_embd, hc, nc);
+            ggml_tensor * post_c = dsv41_lm_read(ctx0, gf, params.lm_inj, lmr.post, hc, c0, nc);
+            ggml_tensor * comb_c = ggml_reshape_3d(ctx0, dsv41_lm_read(ctx0, gf, params.lm_inj, lmr.comb, hc*hc, c0, nc), hc, hc, nc);
+            ggml_tensor * h_new = build_hc_post(out_c, res_c, post_c, comb_c, il);
+            h_new = build_cvec(h_new, il);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_2d(ctx0, ggml_is_contiguous(h_new) ? h_new : ggml_cont(ctx0, h_new),
+                    n_embd*hc, nc), h_dst));
+        }
+        return;
+    }
+
+    // The layers of this graph: all of them, or a layer-major group [lm_il0, lm_il1) (lm_il1 < 0 = to the end, with the output).
+    // A group reads its ubatch's hidden state from its rows of params.lm_hid (unless it starts at layer 0) and leaves it there
+    // (unless it is the last)
+    const int  il_b    = params.lm_il0;
+    const int  il_e    = params.lm_il1 < 0 ? (int) n_layer : std::min((int) n_layer, (int) params.lm_il1);
+    const bool lm_last = params.lm_il1 < 0;
+    const bool lm_grp  = params.lm_hid != nullptr;
+    GGML_ASSERT(lm_grp || (il_b == 0 && lm_last));
+    if (lm_grp) {
+        GGML_ASSERT(params.lm_inj && params.lm_inj->ne[0] == lmr.n);
+        lm_inj = params.lm_inj;
+        lm_wr  = !lm_last;
+        lm_b   = il_b;
+    }
+
     ggml_tensor * cur;
 
-    ggml_tensor * inp = build_inp_embd(model.tok_embd);
-    ggml_tensor * inp_pos = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
-    llm_graph_input_dsv4 * inp_dsv4 = build_inp_dsv4();
-    ggml_build_forward_expand(gf, inp_dsv4->get_raw()->self_kq_mask);
+    ggml_tensor * inp = il_b == 0 ? build_inp_embd(model.tok_embd) : nullptr;
+    ggml_tensor * inp_pos = il_b < il_e ? build_inp_pos() : nullptr;
+    ggml_tensor * inp_out_ids = lm_last ? build_inp_out_ids() : nullptr;
+    llm_graph_input_dsv4 * inp_dsv4 = il_b < il_e ? build_inp_dsv4() : nullptr;   // (the output alone needs no memory)
 
-    auto inp41 = std::make_unique<llm_graph_input_dsv41>(model, inp_dsv4->mctx);
     // embedding input has no token ids: it skips Engram, like the reference's masked (image) positions
     // the gathers go right after the token embeddings, so they share the first graph split (the table stays on the host)
-    std::vector<ggml_tensor *> engram_rows;
-    for (int il = 0; ubatch.token && hparams.ple_n_heads > 0 && il < n_layer; ++il) {
-        if (!hparams.is_ple(il)) {
-            continue;
-        }
-        ggml_tensor * ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) hparams.ple_n_heads*n_tokens);
-        ggml_set_name(ids, ("engram_ids-" + std::to_string(il)).c_str());
-        ggml_set_input(ids);
-        inp41->engram_ids.push_back(ids);
-
-        ggml_tensor * rows = ggml_get_rows(ctx0, model.per_layer_tok_embd, ids);
-        rows = ggml_reshape_2d(ctx0, rows, hparams.ple_head_dim*hparams.ple_n_heads, n_tokens);
-        cb(rows, "engram_rows", il);
-        ggml_build_forward_expand(gf, rows);
-        engram_rows.push_back(rows);
-    }
+    std::vector<ggml_tensor *> engram_rows(std::max<uint32_t>(1, hparams.ple_n_modules), nullptr);   // by Engram module
     ggml_tensor * engram_keep = nullptr;
-    if (hparams.ple_n_heads > 0 && ubatch.token && ubatch.embd) {
-        engram_keep = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, 1, n_tokens);
-        ggml_set_input(engram_keep);
-        ggml_set_name(engram_keep, "engram_keep");
-        inp41->engram_keep = engram_keep;
-    }
     ggml_tensor * cand_pin = nullptr;
-    if (hparams.dsv41_cand_src >= 0) {
-        inp41->cand_csa = hparams.dsv4_compress_ratios[hparams.dsv41_cand_src] == 2;
-        const auto & ci = inp41->cand_csa ? inp_dsv4->get_csa() : inp_dsv4->get_hca();
-        if (ci.kq_mask) {
-            const int64_t bs = hparams.dsv41_cand_block_size;
-            cand_pin = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, (ci.kq_mask->ne[0] + bs - 1)/bs, ci.kq_mask->ne[1], 1, ci.kq_mask->ne[3]);
-            ggml_set_input(cand_pin);
-            ggml_set_name(cand_pin, "cand_pin");
-            inp41->cand_pin = cand_pin;
-        }
-    }
-    res->add_input(std::move(inp41));
+    if (inp_dsv4) {
+        ggml_build_forward_expand(gf, inp_dsv4->get_raw()->self_kq_mask);
 
-    const int64_t hc = hparams.dsv4_hc_mult;
-    ggml_tensor * inpL = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, inp, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
-    cb(inpL, "hc_init", -1);
+        auto inp41 = std::make_unique<llm_graph_input_dsv41>(model, inp_dsv4->mctx);
+        for (int il = il_b; ubatch.token && hparams.ple_n_heads > 0 && il < il_e; ++il) {
+            if (!hparams.is_ple(il)) {
+                continue;
+            }
+            const int e = model.engram_index(il);
+            ggml_tensor * ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) hparams.ple_n_heads*n_tokens);
+            ggml_set_name(ids, ("engram_ids-" + std::to_string(il)).c_str());
+            ggml_set_input(ids);
+            inp41->engram_ids.push_back(ids);
+            inp41->engram_e.push_back(e);
+
+            ggml_tensor * rows = ggml_get_rows(ctx0, model.per_layer_tok_embd, ids);
+            rows = ggml_reshape_2d(ctx0, rows, hparams.ple_head_dim*hparams.ple_n_heads, n_tokens);
+            cb(rows, "engram_rows", il);
+            ggml_build_forward_expand(gf, rows);
+            engram_rows[e] = rows;
+        }
+        if (!inp41->engram_ids.empty() && ubatch.embd) {
+            engram_keep = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, 1, n_tokens);
+            ggml_set_input(engram_keep);
+            ggml_set_name(engram_keep, "engram_keep");
+            inp41->engram_keep = engram_keep;
+        }
+        if (hparams.dsv41_cand_src >= il_b && hparams.dsv41_cand_src < il_e) {
+            inp41->cand_csa = hparams.dsv4_compress_ratios[hparams.dsv41_cand_src] == 2;
+            const auto & ci = inp41->cand_csa ? inp_dsv4->get_csa() : inp_dsv4->get_hca();
+            if (ci.kq_mask) {
+                const int64_t bs = hparams.dsv41_cand_block_size;
+                cand_pin = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, (ci.kq_mask->ne[0] + bs - 1)/bs, ci.kq_mask->ne[1], 1, ci.kq_mask->ne[3]);
+                ggml_set_input(cand_pin);
+                ggml_set_name(cand_pin, "cand_pin");
+                inp41->cand_pin = cand_pin;
+            }
+        }
+        res->add_input(std::move(inp41));
+    }
+
+    ggml_tensor * inpL;
 
     // single-pass mHC: the pre-mix used to collapse the stream lags one sublayer
     ggml_tensor * pre_prev = nullptr;
 
-    for (int il = 0; il < n_layer; ++il) {
+    if (il_b > 0) {
+        // a layer group after the first: the hidden state and the last FFN mix's pre weights of the layers before it
+        ggml_tensor * hid_in = ggml_view_2d(ctx0, params.lm_hid, n_embd*hc, n_tokens, params.lm_hid->nb[1],
+                params.lm_row0*params.lm_hid->nb[1]);
+        inpL     = ggml_reshape_3d(ctx0, hid_in, n_embd, hc, n_tokens);
+        pre_prev = dsv41_lm_read(ctx0, gf, lm_inj, lmr.pre, hc, params.lm_row0, n_tokens);
+    } else {
+        inpL = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, inp, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
+        cb(inpL, "hc_init", -1);
+    }
+
+    for (int il = il_b; il < il_e; ++il) {
         const auto & layer = model.layers[il];
 
         const int e = model.engram_index(il);
-        if (e >= 0 && !engram_rows.empty()) {
+        if (e >= 0 && engram_rows[e]) {
             inpL = build_engram(model, inpL, engram_rows[e], engram_keep, il);
             cb(inpL, "engram_out", il);
         }
@@ -908,6 +1064,19 @@ llama_model_deepseek41::graph::graph(const llama_model & model_base, const llm_g
                 /* gate_up_exps = */ nullptr, /* up_exps_s = */ nullptr, /* gate_exps_s = */ nullptr, /* down_exps_s = */ nullptr,
                 /* selected_experts_in = */ nullptr,
                 g.gate_inp_next, g.probs_b_next, /* pred_in = */ nullptr);
+
+        if (moe_out == nullptr) {
+            // Layer-major, lm_phase 1 (build_moe_ffn wrote the router's picks and weights): the routed experts, the shared expert
+            // and the FFN's build_hc_post come later, in this layer's expert graph (lm_phase 2 above). It reads the normed FFN
+            // input from lm_x, post / comb from lm_inj and the residual - inpL as it is here - from lm_hid
+            GGML_ASSERT(params.lm_phase == 1 && lm_grp && !lm_last && params.lm_x && il + 1 == il_e);
+            ggml_tensor * x_dst = ggml_view_2d(ctx0, params.lm_x, n_embd, n_tokens, params.lm_x->nb[1],
+                    params.lm_row0*params.lm_x->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, cur, x_dst));
+            dsv41_lm_write(ctx0, gf, lm_inj, post, lmr.post, params.lm_row0, n_tokens);
+            dsv41_lm_write(ctx0, gf, lm_inj, comb, lmr.comb, params.lm_row0, n_tokens);
+            break;
+        }
         cb(moe_out, "ffn_moe_out", il);
 
         ggml_tensor * ffn_shexp = build_ffn(cur,
@@ -923,6 +1092,23 @@ llama_model_deepseek41::graph::graph(const llama_model & model_base, const llm_g
         inpL = build_hc_post(cur, residual, post, comb, il);
         inpL = build_cvec(inpL, il);
         cb(inpL, "l_out", il);
+    }
+
+    if (!lm_last) {
+        // a layer group that is not the last: the pre weights for the next layer's attention, then the hidden state, into the
+        // call's tensors at this ubatch's rows (every read of those rows was built - so it runs - before these writes)
+        GGML_ASSERT(lm_grp && pre_prev);
+        ggml_tensor * hid_flat = ggml_reshape_2d(ctx0, ggml_is_contiguous(inpL) ? inpL : ggml_cont(ctx0, inpL), n_embd*hc, n_tokens);
+        // The layer's own tail goes into the graph first, so that the pre weights follow it - where the whole graph has them (it
+        // builds them with the next layer). Right after the expert step of a layer whose experts are on another GPU they would
+        // be placed on that GPU: the same values up to rounding, but not the whole graph's numbers (and two more copies a layer)
+        ggml_build_forward_expand(gf, hid_flat);
+        dsv41_lm_write(ctx0, gf, lm_inj, pre_prev, lmr.pre, params.lm_row0, n_tokens);
+        ggml_tensor * dst = ggml_view_2d(ctx0, params.lm_hid, n_embd*hc, n_tokens, params.lm_hid->nb[1],
+                params.lm_row0*params.lm_hid->nb[1]);
+        res->t_lm_hidden = ggml_cpy(ctx0, hid_flat, dst);
+        ggml_build_forward_expand(gf, res->t_lm_hidden);
+        return;
     }
 
     // no hc_head: collapse with the last FFN's pre-mix
