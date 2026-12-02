@@ -565,7 +565,14 @@ struct llama_moe_stream_layer {
     int32_t               vx_fmt_li    = -1; // this layer's ordinal within its parent format group
     bool                  vp_built = false;   // the last one-token graph built this layer's device pass in its launch
     std::vector<int32_t>  vx_seen;    // remap scratch: the distinct VRAM-held experts of a call
-    bool vx_held(int32_t e) const { return !vx_slot.empty() && vx_slot[e] >= 0; }
+    // MOE_COPROC (a second card as a co-processor, llama_moe_stream::cp_setup): cp_slot = the expert's place in this layer's
+    // tensors on that card, -1 = not there (empty = the feature is off); cp_on = this call is a one-token decode call, in which
+    // these experts count as held (set by set_decode before every batch). In every other call they are ordinary experts
+    std::vector<int32_t>  cp_slot;
+    bool                  cp_on = false;
+    bool cp_has(int32_t e)  const { return !cp_slot.empty() && cp_slot[e] >= 0; }
+    bool cp_held(int32_t e) const { return cp_on && cp_slot[e] >= 0; }
+    bool vx_held(int32_t e) const { return (!vx_slot.empty() && vx_slot[e] >= 0) || (cp_on && cp_slot[e] >= 0); }
 
     // stats, one set per phase: prompt processing and decode, so that ms/token means the same
     // thing on both sides of the phase change (the old single set divided the stall by all
@@ -2129,6 +2136,7 @@ struct llama_moe_stream {
         for (auto & slp : layers) {
             if (slp) {
                 slp->decode_phase = decode;
+                slp->cp_on        = cp_ready_flag && decode && n_tok == 1 && !slp->cp_slot.empty();   // MOE_COPROC
             }
         }
         if (ctx != nullptr && ctx != ctx_last) {
@@ -2860,6 +2868,17 @@ struct llama_moe_stream {
     // GPU only). whole_dev[il]: the device that holds whole layer il's experts (--moe-stream-gpu-layers-device, else the layer's own device).
     // router_dev_all[il]: the GPU that runs layer il's router (null: the CPU, or not known), set after the weights load
     ggml_backend_dev_t              pool_dev     = nullptr;
+    // MOE_COPROC=<device>: a second card as a co-processor for hot experts in one-token decode calls (the last section of
+    // llama-moe-stream.cpp). cp_ud = the layer's record for the two graph ops, null = the layer has none
+    struct cp_state;
+    cp_state * cp            = nullptr;
+    bool       cp_ready_flag = false;
+    bool       cp_tier_top   = false;   // MOE_COPROC_TIER=top
+    bool   cp_setup(bool swiglu_clamp_arch, const std::vector<float> & clamp_limit);
+    void * cp_ud(int32_t il) const;
+    void   cp_print() const;
+    static void cp_launch_op(ggml_tensor * dst, const ggml_tensor * a, const ggml_tensor * b, const ggml_tensor * c, int ith, int nth, void * userdata);
+    static void cp_join_op(ggml_tensor * dst, const ggml_tensor * a, const ggml_tensor * b, int ith, int nth, void * userdata);
     bool                            pool_dev_set = false;
     std::vector<ggml_backend_dev_t> whole_dev;
     std::vector<uint8_t>            whole_test_other;   // MOE_STREAM_TEST_WHOLE_OTHER_CARD (test only): counts as on another GPU for the drop

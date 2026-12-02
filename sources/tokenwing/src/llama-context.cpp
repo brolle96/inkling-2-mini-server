@@ -661,6 +661,18 @@ llama_context::llama_context(
                 sched_reserve();
             }
             ms->vx_report(gdev);
+            {   // MOE_COPROC=<device>: a second card as a co-processor for hot experts in reply tokens (llama-moe-stream.cpp)
+                std::vector<float> cp_lim((size_t) model.hparams.n_layer(), 0.0f);
+                for (size_t cil = 0; cil < cp_lim.size(); cil++) {
+                    cp_lim[cil] = model.hparams.swiglu_clamp_exp[cil];
+                }
+                const bool cp_clamp_arch = model.arch == LLM_ARCH_MAPLE || model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41 ||
+                                           (model.arch == LLM_ARCH_DFLASH && model.hparams.dsv4_hc_mult > 0) || model.arch == LLM_ARCH_HY_V4;
+                if (ms->cp_setup(cp_clamp_arch, cp_lim)) {
+                    sched_need_reserve = true;
+                    sched_reserve();
+                }
+            }
             llama_memory_note_alloc_failure(false);   // (the pool sizing's trial reserves fail on purpose; they are not the context's failure)
             // The whole-layer fit leaves the pool's GPU's --moe-stream-vram-free to the pool. When the pool could not keep it (whole layers
             // took too much) and that GPU holds a whole layer, this context fails as a device allocation does: common loads the model again

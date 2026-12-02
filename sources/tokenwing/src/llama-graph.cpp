@@ -2911,6 +2911,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // x_c = a chunk of the expert input ([n_embd, nt] rows of the call) with its ids / weights views - the same chain on
     // the chunk only (the plain path: the whole ubatch)
     bool ca_mark_wave = true;   // a layer-major wave marks only its last chunk (below)
+    // MOE_COPROC (a second card as a co-processor for hot experts, llama_moe_stream::cp_setup): the launch op of this layer's
+    // one-token graph, built right after the remap op; build_expert_wave joins the card's pairs into the host's ffn_moe_down
+    ggml_tensor * cp_launch = nullptr;
+
     const auto build_expert_wave = [&](ggml_tensor * ids_gemm, ggml_tensor * weights, int wave = 0, ggml_tensor * x_c = nullptr) -> ggml_tensor * {
         ggml_tensor * cur = x_c ? x_c : cur_in;
         const int64_t nt  = x_c ? x_c->ne[1] : n_tokens;
@@ -3134,6 +3138,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             mark_zero_tail(cur_gate_mm, gate_w);
         }
         cb(experts, "ffn_moe_down", il);
+        if (cp_launch != nullptr && wave == 0 && nt == 1 && x_c == nullptr) {   // MOE_COPROC: the second card's pairs into their (zero) columns
+            experts = ggml_map_custom2_inplace(ctx0, experts, cp_launch, llama_moe_stream::cp_join_op, 1, mstream->cp_ud(il));
+            cb(experts, "ffn_moe_down_joined", il);
+        }
         if (amax_src1.scale_s) {
             experts = ggml_mul(ctx0, experts, amax_src1.scale_s);
         }
@@ -4084,6 +4092,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 }
 
                 cb(ids_gemm, "ffn_moe_topk_stream", il);
+
+                // MOE_COPROC: after the remap op, before the host's expert matmuls - the second card starts on its pairs
+                if (w == 0 && n_waves == 1 && n_tokens == 1 && lm_phase == 0 && mstream->cp_ud(il) != nullptr) {
+                    cp_launch = ggml_map_custom3(ctx0, ids_cont, cur_in, ids_gemm, llama_moe_stream::cp_launch_op, 1, mstream->cp_ud(il));
+                    cb(cp_launch, "ffn_moe_coproc_launch", il);
+                    ggml_build_forward_expand(gf, cp_launch);
+                }
 
                 // The VRAM expert pool's device pass, once per layer (wave 0). Its ids op is a CPU op and is expanded
                 // right after the host ids op (then both ids ops and the host matmuls are one CPU region and
