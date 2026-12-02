@@ -1022,6 +1022,11 @@ private repository `brolle96/inkling-2-mini-server`. It holds:
   given in `patches/README.md`: three upstream pieces (PR #29791, PR #33186, PR #33116) and our own patch.
 - `scripts/make-llama-tree.sh /ai/new-folder` — recreates the patched tree on this server from those patches.
   Verified 2026-11-28: the rebuilt tree is identical to `/ai/llama.cpp-fusion` (same git tree hash).
+- `sources/` (since 2026-12-02) — the source code of both engines with the patches applied, so a clone is enough to
+  build them: `sources/llama.cpp` (upstream `8e23278c7`, then one commit per patch file; identical to
+  `/ai/llama.cpp-fusion`, tree `02205c4a…`) and `sources/tokenwing` (TokenWing `2397632` from
+  github.com/runmyai/tokenwing plus `patches/tokenwing`; identical to `/ai/tokenwing`, tree `a8c4f295…`). Both are
+  MIT-licensed (`LICENSE` in each folder).
 
 The API key file, model files and the server's address are deliberately not in the repository.
 

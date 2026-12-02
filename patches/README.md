@@ -32,6 +32,11 @@ forward.
 
 ## Rebuilding the tree
 
+Since 2 Dec 2026 the result is also in the repository: `sources/llama.cpp` is the upstream snapshot followed by one commit
+per patch file, in the order above, and its tree is identical to `/ai/llama.cpp-fusion` (`test-loads5`, tree
+`02205c4a…`); `sources/tokenwing` is the same for TokenWing (`patches/tokenwing`, identical to `/ai/tokenwing`,
+`deepseek41`, tree `a8c4f295…`). Build from there, or recreate the tree from the patch files:
+
 ```bash
 scripts/make-llama-tree.sh /ai/llama.cpp-new
 ```
