@@ -1,0 +1,75 @@
+#version 450
+
+#include "generic_binary_head.glsl"
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// RMS norm, optionally times a weight row, for F32 rows of more than 512 elements whose length, offsets and
+// strides are whole vec4 units (the host checks this). Same result as rms_norm.comp.
+//
+// The buffers are bound as vec4 arrays (A_TYPE, B_TYPE and D_TYPE are vec4), so one load brings 4 elements and a
+// work group of 1024 covers a row of up to 4096 elements in one loop round. The time of such a small dispatch
+// follows the number of loads an invocation issues one after another: for 2304 elements the scalar shader with a
+// work group of 512 needs 5 rounds for the sum and 5 for the result.
+
+#define BLOCK_SIZE 1024
+#define MAX_SG 128
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout (constant_id = 1) const bool do_multiply = false;
+
+shared float sumsh[MAX_SG];
+
+void main() {
+    const uint ncols     = p.ne00;
+    const uint n4        = ncols >> 2;
+    const uint nrows     = gl_NumWorkGroups.x;
+    const uint nchannels = p.ne02;
+    const uint nsamples  = p.ne03;
+
+    const uint row       = gl_WorkGroupID.x;
+    const uint tid       = gl_LocalInvocationID.x;
+
+    // grid.y/z are clamped to the device workgroup limit, iterate over the excess channels/samples
+    for (uint samp = gl_WorkGroupID.z; samp < nsamples; samp += gl_NumWorkGroups.z) {
+        for (uint channel = gl_WorkGroupID.y; channel < nchannels; channel += gl_NumWorkGroups.y) {
+            barrier();
+
+            // offsets in vec4 units
+            const uint a4 = (samp*p.nb03 + channel*p.nb02 + row*p.nb01 + get_aoffset()) >> 2;
+            const uint b4 = (src1_idx(0, row, channel, samp) + get_boffset()) >> 2;
+            const uint d4 = (((samp*nchannels + channel)*nrows + row)*ncols + get_doffset()) >> 2;
+
+            float sum = 0.0f;
+            for (uint i = tid; i < n4; i += BLOCK_SIZE) {
+                const vec4 x = data_a[a4 + i];
+                sum += dot(x, x);
+            }
+
+            sum = subgroupAdd(sum);
+            if (gl_NumSubgroups > 1) {
+                if (subgroupElect()) {
+                    sumsh[gl_SubgroupID] = sum;
+                }
+                barrier();
+                // each subgroup reads the partials, so one workgroup barrier is enough
+                sum = 0.0f;
+                for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+                    sum += sumsh[i];
+                }
+                sum = subgroupAdd(sum);
+            }
+
+            const float scale = inversesqrt(sum / float(ncols) + p.param1);
+
+            for (uint i = tid; i < n4; i += BLOCK_SIZE) {
+                vec4 v = scale * data_a[a4 + i];
+                if (do_multiply) {
+                    v *= data_b[b4 + i];
+                }
+                data_d[d4 + i] = v;
+            }
+        }
+    }
+}
