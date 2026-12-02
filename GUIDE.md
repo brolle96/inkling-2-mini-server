@@ -868,12 +868,14 @@ works). Measuring tools and switches: `bench/inkling-token/README.md`.
 > removed, and `run-server`, `models.ini` and `/ai/GUIDE.md` are this morning's files again (checked against `main`). The
 > old router runs again (plain build, old menu, Qwen-35b loaded), started detached with `setsid` so that it outlives
 > an SSH session (log `/tmp/run-server.log`; stop with `pkill -x llama-server`). The owner installs the new setup from
-> this branch. What it needs on the server, in this order: the router tree (a worktree on `test-loads5` plus
-> `patches/0012-server-router-engine-per-model.patch`, built like `build-cuda-vulkan-nomma`), `server/engines/*` into
+> this branch. What it needs on the server, in this order: the router, built from `sources/llama.cpp` of this branch
+> (it already contains patch 12; same build options as `build-cuda-vulkan-nomma`), `server/engines/*` into
 > `/ai/engines/`, `server/ai` into `/usr/local/bin/`, `server/models.ini`, `server/models-legacy.ini` and
 > `server/run-server` into `/ai/models/`, `server/ai-router.service` into `/etc/systemd/system/` (then `restorecon`,
 > `systemctl daemon-reload`, `systemctl enable --now ai-router`). The router program path in `run-server` must match
-> where the router is built (`/ai/llama.cpp-router/build-cuda-vulkan-nomma/bin/llama-server`).
+> where the router is built (`/ai/llama.cpp-router/build-cuda-vulkan-nomma/bin/llama-server` in the first install).
+> Since 2 Dec the engine sources are in this repository (`sources/`, see 6.3a): `sources/llama.cpp` one commit before
+> patch 12 is exactly the Inkling engine that runs, and `sources/tokenwing` is exactly the TokenWing that runs.
 > Not restorable: the launcher logs and TokenWing's learned usage files (`*.usage.json`, `*.wm` next to Qwen3.8 and
 > both DeepSeek models) were updated by the test runs of that day, as by any use.
 
