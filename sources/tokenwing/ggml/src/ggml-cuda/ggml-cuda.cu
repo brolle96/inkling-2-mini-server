@@ -4142,6 +4142,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     ggml_tensor * node = cgraph->nodes[i];
 
+    // GGML_CUDA_QWEN4_HC_FUSE=1: the hyper-connection matvecs of qwen4exp with the small steps around them
+    if (node->op == GGML_OP_MUL_MAT) {
+        const int n_hc = ggml_cuda_try_qwen4_hc(*cuda_ctx, cgraph, i);
+        if (n_hc > 0) {
+            return n_hc;
+        }
+    }
+
     // GGML_CUDA_FUSE_AMAX=1: build_amax_src1_f16's ten nodes as one kernel
     if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_ABS && ggml_cuda_fuse_amax_on() &&
             ggml_cuda_match_amax(cgraph, i)) {
