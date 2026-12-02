@@ -23,9 +23,14 @@ What made the difference, in order: experts back on the card (one upstream fix),
 the AMD card's clock held steady (it was flipping between a slow and a fast gear), faster shaders for two small
 steps, and keeping the full-attention layers off the slow NVIDIA card.
 
-The patched build is a test build. The server's daily setup still runs the stock build. To use the patched
-build from a client such as OpenCode, start it on the server with `/ai/models/inkling-196k start`
-([server/inkling-196k.sh](server/inkling-196k.sh)); it takes the daily server's port and key.
+**Since 2 Dec 2026 one router serves every model on its fastest engine** (service `ai-router`, started at boot):
+pick a model in OpenCode and the server switches by itself. On the server, `ai` shows what is loaded and
+`ai load <name>` switches by hand. The menu is [server/models.ini](server/models.ini); how it works is in
+[GUIDE.md](GUIDE.md) sections 4.3 and 6.0e. After adding a model to the menu, refresh OpenCode's list:
+
+```bash
+python3 scripts/sync-opencode-models.py
+```
 
 ## What is in here
 
@@ -34,7 +39,7 @@ build from a client such as OpenCode, start it on the server with `/ai/models/in
 | [GUIDE.md](GUIDE.md) | The server's setup guide and the running work log. Edited on the server at `/ai/GUIDE.md`, mirrored here. |
 | [bench/](bench/) | Speed and correctness tests, and every result so far ([bench/results.md](bench/results.md)). |
 | [patches/](patches/) | The changes to llama.cpp, as patch files on top of one upstream commit. See [patches/README.md](patches/README.md). |
-| [server/](server/) | Copies of the server's own config files (`models.ini`, `run-server`, `build-all.sh`), and the full-performance mode (`perf-mode.sh`, `ai-perf-mode.service`). No keys. |
+| [server/](server/) | Copies of the server's own files: the router's menu (`models.ini`), `run-server`, the boot services (`ai-router.service`, `ai-perf-mode.service`), the `ai` command, the engine starters (`engines/`), the launcher scripts, `build-all.sh`, `perf-mode.sh`. No keys. |
 | [scripts/](scripts/) | Helpers that talk to the server over SSH. |
 | [docs/](docs/) | Hand-over notes for follow-up work. |
 

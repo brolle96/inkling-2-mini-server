@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# Start the llama.cpp model-router server (port 9931).
+# Start the llama.cpp model router (port 9931).
+#
+# Normally the boot service ai-router runs this (systemctl status ai-router; short: ai). By hand, for a test,
+# stop the service first (ai off), because both use port 9931.
 #
 # USAGE:
-#   ./run-server            # default: BOTH GPUs — NVIDIA via CUDA + AMD via Vulkan
-#   ./run-server cuda       # NVIDIA GTX 1660 SUPER only (CUDA backend)
-#   ./run-server vulkan     # AMD RX 6950 XT only (Vulkan/RADV backend)
-#   ./run-server hip        # AMD RX 6950 XT only (ROCm/HIP backend)
+#   ./run-server            # the daily router: our patched router (/ai/llama.cpp-router, patch 12) with the menu
+#                           # models.ini, where every model names the engine that starts it (llama-fast,
+#                           # llama-plain or tokenwing in /ai/engines)
+#   ./run-server cuda       # OLD single-card modes: the plain router with the legacy menu models-legacy.ini
+#   ./run-server vulkan     #   NVIDIA only / AMD only via Vulkan / AMD only via ROCm (HIP), as before 2 Dec 2026.
+#   ./run-server hip        #   They cannot read the new menu (the plain router does not know "engine").
 #
-# Each mode uses its own prebuilt static binary under /ai/llama.cpp/build-*.
-# See /ai/GUIDE.md for the build details and the reasoning behind the
-# CUDA+Vulkan combination.
+#   PORT=9941 PRESET=/path/menu.ini ./run-server     another port or menu, for tests next to the daily router
 #
 # AUTH: /ai/models/api-keys.txt is the single source of truth.
 # The key is exported into LLAMA_API_KEY rather than passed with
@@ -28,52 +31,43 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LLAMA_DIR=/ai/llama.cpp
 KEY_FILE="$HERE/api-keys.txt"
-PRESET="$HERE/models.ini"
 HOST=0.0.0.0          # listens on all IPv4 interfaces
-PORT=9931
+PORT="${PORT:-9931}"
 
-# --- mode selection -----------------------------------------------------------
-# Each mode: build dir suffix -> device list passed to --device
-#   default : build-cuda-vulkan, NVIDIA via CUDA + AMD via Vulkan.
-#             DEVICES is intentionally EMPTY here. arg.cpp applies CLI args
-#             AFTER preset values, so passing --device on the command line
-#             would override the per-section `device` keys in models.ini and
-#             break models that must be pinned to one card (e.g. Inkling-2-Mini
-#             cannot allocate its ~6.6 GiB CUDA0 pp compute buffer and has to
-#             run on Vulkan0 alone). The [*] section of models.ini supplies the
-#             default Vulkan0,CUDA0 list instead.
-#   cuda    : NVIDIA only
-#   vulkan  : AMD only, via Vulkan (RADV)
-#   hip     : AMD only, via ROCm/HIP (shows up as ROCm0)
-# The single-backend modes DO pass --device, because those builds do not expose
-# the device names used in models.ini (build-hip only has ROCm0, etc.).
 MODE="${1:-default}"
 
+# Router arguments. Only the router's own settings go here: arg.cpp applies these AFTER the menu's values and
+# passes them to every model it starts, so a model setting on this line would override every menu entry (and
+# --flash-attn here would also reach the TokenWing models, which run with its default). Model settings live in
+# the menu ([*] for all entries).
+ROUTER_ARGS=(--host "$HOST" --port "$PORT" --models-max 1)
+
 case "$MODE" in
-    default)      BUILD=build-cuda-vulkan; DEVICES=""               ;;
-    cuda)         BUILD=build-cuda;        DEVICES="CUDA0"         ;;
-    vulkan)       BUILD=build-vulkan;      DEVICES="Vulkan0"       ;;
-    hip)          BUILD=build-hip;         DEVICES="ROCm0"         ;;
+    default)
+        BIN=/ai/llama.cpp-router/build-cuda-vulkan-nomma/bin/llama-server
+        PRESET="${PRESET:-$HERE/models.ini}"
+        ;;
+    cuda|vulkan|hip)
+        # the old modes, unchanged: plain router, legacy menu, model settings on the command line
+        case "$MODE" in
+            cuda)   BIN=/ai/llama.cpp/build-cuda/bin/llama-server;   DEVICES=CUDA0   ;;
+            vulkan) BIN=/ai/llama.cpp/build-vulkan/bin/llama-server; DEVICES=Vulkan0 ;;
+            hip)    BIN=/ai/llama.cpp/build-hip/bin/llama-server;    DEVICES=ROCm0   ;;
+        esac
+        PRESET="${PRESET:-$HERE/models-legacy.ini}"
+        ROUTER_ARGS+=(--device "$DEVICES" --split-mode layer --flash-attn on --parallel 1)
+        ;;
     *)
-        echo "ERROR: unknown mode '$MODE' (use: cuda | vulkan | hip, or none for both GPUs)" >&2
+        echo "ERROR: unknown mode '$MODE' (use: cuda | vulkan | hip, or nothing for the daily router)" >&2
         exit 1
         ;;
 esac
 
-BIN="$LLAMA_DIR/$BUILD/bin/llama-server"
-
-# Build the --device argument only when the mode pins a device.
-DEVICE_ARGS=()
-if [ -n "$DEVICES" ]; then
-    DEVICE_ARGS=(--device "$DEVICES")
-fi
-
 for f in "$KEY_FILE" "$PRESET"; do
     [ -r "$f" ] || { echo "ERROR: cannot read $f" >&2; exit 1; }
 done
-[ -x "$BIN" ] || { echo "ERROR: $BIN not found (run /ai/build-all.sh)" >&2; exit 1; }
+[ -x "$BIN" ] || { echo "ERROR: $BIN not found" >&2; exit 1; }
 
 # First non-empty, non-comment line is the key.
 LLAMA_API_KEY="$(sed -e 's/[[:space:]]*$//' -e '/^#/d' -e '/^$/d' "$KEY_FILE" | head -n1)"
@@ -92,17 +86,10 @@ export VK_DRIVER_FILES="${VK_DRIVER_FILES:-/usr/share/vulkan/icd.d/radeon_icd.x8
 
 echo "mode:   $MODE"
 echo "binary: $BIN"
-echo "device: ${DEVICES:-<from models.ini preset>}"
+echo "menu:   $PRESET"
+echo "port:   $PORT"
 
 # Run from the preset directory so relative paths in the preset resolve.
 cd "$HERE"
 
-exec "$BIN" \
---models-preset "$PRESET" \
-${DEVICE_ARGS[@]+"${DEVICE_ARGS[@]}"} \
---split-mode layer \
---host "$HOST" \
---port "$PORT" \
---models-max 1 \
---flash-attn on \
---parallel 1
+exec "$BIN" --models-preset "$PRESET" "${ROUTER_ARGS[@]}"

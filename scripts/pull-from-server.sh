@@ -22,5 +22,13 @@ mkdir -p "$HERE/server"
 fetch /ai/GUIDE.md             GUIDE.md
 fetch /ai/models/models.ini    server/models.ini
 fetch /ai/models/run-server    server/run-server
+fetch /ai/models/models-legacy.ini server/models-legacy.ini
+fetch /etc/systemd/system/ai-router.service server/ai-router.service
+fetch /usr/local/bin/ai        server/ai
+mkdir -p "$HERE/server/engines/flags"
+for f in common.sh llama-fast llama-plain tokenwing flags/qwen38.txt flags/deepseek41.txt; do
+    fetch "/ai/engines/$f" "server/engines/$f"
+done
 fetch /ai/build-all.sh         server/build-all.sh
-chmod +x "$HERE/server/run-server" "$HERE/server/build-all.sh"
+chmod +x "$HERE/server/run-server" "$HERE/server/build-all.sh" "$HERE/server/ai" \
+    "$HERE/server/engines/llama-fast" "$HERE/server/engines/llama-plain" "$HERE/server/engines/tokenwing"

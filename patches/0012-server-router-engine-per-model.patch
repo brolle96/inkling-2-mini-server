@@ -1,0 +1,201 @@
+From 6840cf74c12bd71ecd6ab61f41b4ffabbb3244d8 Mon Sep 17 00:00:00 2001
+From: brolle96 <brolle96@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 12:05:27 +0100
+Subject: [PATCH] server: router presets may name the engine that starts a
+ model (engine, engine-env, engine-args)
+
+Three preset-only options for router mode:
+  engine       the program that starts this model instead of the router's own binary; it gets the same
+               arguments and must speak the router-child protocol (any llama-server or a wrapper that execs one)
+  engine-env   KEY=VALUE pairs, space separated (quotes keep spaces), set in that model's environment
+  engine-args  arguments appended to that model's command line as they are, not checked against the
+               router's own options (for switches only the other engine knows)
+Like stop-timeout and load-on-startup they are never passed on as command-line arguments. The unified
+binary's subcommand (LLAMA_APP_CMD) is only inserted when the router's own binary starts the child.
+---
+ common/arg.cpp                 | 21 +++++++++
+ common/arg.h                   |  3 ++
+ tools/server/server-models.cpp | 80 +++++++++++++++++++++++++++++++++-
+ tools/server/server-models.h   |  1 +
+ 4 files changed, 103 insertions(+), 2 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index c322b5c0f..d4a5104ac 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4871,6 +4871,27 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
+         [](common_params &, const std::string &) { /* unused */ }
+     ).set_env(COMMON_ARG_PRESET_DEDUP_CACHE_MODELS).set_preset_only());
+ 
++    args.push_back(common_arg(
++        {"engine"}, "PATH",
++        "in server router mode, the program that starts this model instead of the router's own binary\n"
++        "(it gets the same arguments and must speak the router-child protocol, like any llama-server)",
++        [](common_params &, const std::string &) { /* unused */ }
++    ).set_env(COMMON_ARG_PRESET_ENGINE).set_preset_only());
++
++    args.push_back(common_arg(
++        {"engine-env"}, "KEY=VALUE ...",
++        "in server router mode, extra environment variables for this model's process, separated by spaces\n"
++        "(quotes keep spaces inside a value)",
++        [](common_params &, const std::string &) { /* unused */ }
++    ).set_env(COMMON_ARG_PRESET_ENGINE_ENV).set_preset_only());
++
++    args.push_back(common_arg(
++        {"engine-args"}, "ARGS",
++        "in server router mode, extra arguments appended to this model's command line as they are,\n"
++        "without being checked against the router's own options (for engine-only switches)",
++        [](common_params &, const std::string &) { /* unused */ }
++    ).set_env(COMMON_ARG_PRESET_ENGINE_ARGS).set_preset_only());
++
+     // args.push_back(common_arg(
+     //     {"pin"},
+     //     "in server router mode, do not unload this model if models_max is exceeded",
+diff --git a/common/arg.h b/common/arg.h
+index a7cf30be4..ec9fd3c05 100644
+--- a/common/arg.h
++++ b/common/arg.h
+@@ -14,6 +14,9 @@
+ #define COMMON_ARG_PRESET_LOAD_ON_STARTUP    "__PRESET_LOAD_ON_STARTUP"
+ #define COMMON_ARG_PRESET_STOP_TIMEOUT       "__PRESET_STOP_TIMEOUT"
+ #define COMMON_ARG_PRESET_DEDUP_CACHE_MODELS "__PRESET_DEDUP_CACHE_MODELS"
++#define COMMON_ARG_PRESET_ENGINE             "__PRESET_ENGINE"
++#define COMMON_ARG_PRESET_ENGINE_ENV         "__PRESET_ENGINE_ENV"
++#define COMMON_ARG_PRESET_ENGINE_ARGS        "__PRESET_ENGINE_ARGS"
+ 
+ //
+ // CLI argument parsing
+diff --git a/tools/server/server-models.cpp b/tools/server/server-models.cpp
+index a8077bd71..a4156734c 100644
+--- a/tools/server/server-models.cpp
++++ b/tools/server/server-models.cpp
+@@ -31,6 +31,7 @@
+ #include <fstream>
+ #include <random>
+ #include <sstream>
++#include <cctype>
+ #include <cstring>
+ 
+ #ifndef _WIN32
+@@ -329,6 +330,46 @@ static std::vector<std::string> get_environment() {
+     return env;
+ }
+ 
++// split a preset value into words on whitespace; single or double quotes keep spaces inside one word
++static std::vector<std::string> split_engine_words(const std::string & s, const std::string & what) {
++    std::vector<std::string> out;
++    std::string cur;
++    bool in_word = false;
++    char quote   = 0;
++    for (char c : s) {
++        if (quote) {
++            if (c == quote) {
++                quote = 0;
++            } else {
++                cur += c;
++            }
++            continue;
++        }
++        if (c == '"' || c == '\'') {
++            quote   = c;
++            in_word = true;
++            continue;
++        }
++        if (std::isspace((unsigned char) c)) {
++            if (in_word) {
++                out.push_back(cur);
++                cur.clear();
++                in_word = false;
++            }
++            continue;
++        }
++        cur += c;
++        in_word = true;
++    }
++    if (quote) {
++        LOG_WRN("%s: unclosed quote in '%s', taking the rest as one word\n", what.c_str(), s.c_str());
++    }
++    if (in_word) {
++        out.push_back(cur);
++    }
++    return out;
++}
++
+ void server_model_meta::update_args(common_preset_context & ctx_preset, std::string bin_path) {
+     // update params
+     unset_reserved_args(preset, false);
+@@ -338,15 +379,42 @@ void server_model_meta::update_args(common_preset_context & ctx_preset, std::str
+     // the child output goes through the router to its terminal, so it follows the router colors
+     preset.set_option(ctx_preset, "LLAMA_ARG_LOG_COLORS", common_log_get_colors(common_log_main()) ? "on" : "off");
+     // TODO: maybe validate preset before rendering ?
++    // the preset may name another program to start this model (engine); it gets the same arguments
++    std::string engine;
++    const bool has_engine = preset.get_option(COMMON_ARG_PRESET_ENGINE, engine) && !engine.empty();
++
+     // render args
+-    args = preset.to_args(bin_path);
++    args = preset.to_args(has_engine ? engine : bin_path);
+ 
+     // unified binary dispatches by subcommand, re-inject it right after the
+     // binary path so the child starts as 'llama serve ...' not 'llama ...'
++    // (only when this binary starts the child: another engine has its own command line)
+     const char * app_cmd = std::getenv("LLAMA_APP_CMD");
+-    if (app_cmd != nullptr && app_cmd[0] != '\0' && !bin_path.empty()) {
++    if (!has_engine && app_cmd != nullptr && app_cmd[0] != '\0' && !bin_path.empty()) {
+         args.insert(args.begin() + 1, app_cmd);
+     }
++
++    // engine-args: appended as they are, after everything else, so they win over earlier values
++    std::string engine_args;
++    if (preset.get_option(COMMON_ARG_PRESET_ENGINE_ARGS, engine_args)) {
++        for (auto & a : split_engine_words(engine_args, name + " engine-args")) {
++            args.push_back(a);
++        }
++    }
++
++    // engine-env: KEY=VALUE pairs for the child's environment
++    engine_env.clear();
++    std::string env_str;
++    if (preset.get_option(COMMON_ARG_PRESET_ENGINE_ENV, env_str)) {
++        for (auto & kv : split_engine_words(env_str, name + " engine-env")) {
++            const auto eq = kv.find('=');
++            if (eq == std::string::npos || eq == 0) {
++                LOG_WRN("%s engine-env: '%s' is not KEY=VALUE, ignored\n", name.c_str(), kv.c_str());
++                continue;
++            }
++            engine_env.push_back(kv);
++        }
++    }
+ }
+ 
+ void server_model_meta::update_caps(const common_params & base) {
+@@ -1246,6 +1314,14 @@ void server_models::load(const std::string & name, const load_options & opts) {
+         std::vector<std::string> child_args = inst.meta.args; // copy
+         std::vector<std::string> child_env  = base_env; // copy
+         child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(base_params.port));
++        for (const auto & kv : inst.meta.engine_env) {
++            const auto eq = kv.find('=');
++            set_child_env(child_env, kv.substr(0, eq), kv.substr(eq + 1));
++        }
++        if (!inst.meta.engine_env.empty()) {
++            SRV_INF("model name=%s: %zu extra environment variable(s) from engine-env\n",
++                    inst.meta.name.c_str(), inst.meta.engine_env.size());
++        }
+ 
+         if (opts.role == SERVER_ROLE_DOWNLOAD) {
+             inst.meta.status = SERVER_MODEL_STATUS_DOWNLOADING;
+diff --git a/tools/server/server-models.h b/tools/server/server-models.h
+index fa5322ad8..a2ca8872d 100644
+--- a/tools/server/server-models.h
++++ b/tools/server/server-models.h
+@@ -81,6 +81,7 @@ struct server_model_meta {
+     server_model_status status = SERVER_MODEL_STATUS_UNLOADED;
+     int64_t last_used = 0; // for LRU unloading
+     std::vector<std::string> args; // args passed to the model instance, will be populated by render_args()
++    std::vector<std::string> engine_env; // KEY=VALUE pairs from the preset's engine-env, set in the child's environment
+     json loaded_info; // info to be reflected via /v1/models endpoint ; if in DOWNLOADING state, it should contain download progress info
+     json progress; // reflect load or download progress info, if any
+     int exit_code = 0; // exit code of the model instance process (only valid if status == FAILED)
+-- 
+2.56.1
+

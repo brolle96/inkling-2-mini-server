@@ -1,0 +1,25 @@
+#!/bin/bash
+# Engine starter: TokenWing (/ai/tokenwing, build-dl-noomp: branch deepseek41 with our patches 1-19), for models
+# bigger than the cards and memory (Qwen3.8-Flash-Next, DeepSeek V4.1 Flash).
+#
+# The menu entry must name a flag set in engine-env: FLAGS=<name> reads /ai/engines/flags/<name>.txt. The set holds
+# everything the old launcher script passed (cards, cache, threads, sampling, the --moe-stream-* switches). It goes
+# FIRST on the command line, so the entry's own settings and its engine-args, which the router puts after it,
+# win over it: a custom set-up can change one value without a new flag file.
+#
+# The memory limit the launchers set with systemd-run (all memory minus 3 GiB, no swap) is now set on the router's
+# service, ai-router, and covers this process too. Nothing here may print to stdout (see common.sh).
+source /ai/engines/common.sh
+: "${FLAGS:?the menu entry must set FLAGS=<name> in engine-env (a file in /ai/engines/flags/)}"
+flags_file=/ai/engines/flags/$FLAGS.txt
+[ -r "$flags_file" ] || { say "flag set not found: $flags_file"; exit 1; }
+perf_on
+wait_cards_empty || exit 1
+unset VK_DRIVER_FILES                  # the launchers never set it for TokenWing (it uses ROCm and CUDA)
+export DO_NOT_TRACK=1
+[ -f /etc/profile.d/rocm.sh ] && source /etc/profile.d/rocm.sh >&2
+[ -f /etc/profile.d/cuda.sh ] && source /etc/profile.d/cuda.sh >&2
+echo 900 > /proc/self/oom_score_adj    # if memory runs out, this model is stopped first (as with the launchers)
+# one or more settings per line; "#" starts a comment
+mapfile -t base < <(sed -e 's/#.*//' "$flags_file" | tr -s ' \t' '\n' | sed '/^$/d')
+exec /ai/tokenwing/build-dl-noomp/bin/llama-server "${base[@]}" "$@"

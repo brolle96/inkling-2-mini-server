@@ -36,11 +36,19 @@ def main():
     ap.add_argument("--gen", type=int, default=256)
     ap.add_argument("--funcs", type=int, default=40)
     ap.add_argument("--top", type=int, default=5)
+    ap.add_argument("--key-file", default=None, help="API key file (first non-comment line), for servers with a key")
+    ap.add_argument("--model", default=None, help="model name, only needed when talking to the router")
     a = ap.parse_args()
     body = {"prompt": build_prompt(a.funcs), "n_predict": a.gen, "temperature": 0, "top_k": 1, "seed": 42,
             "cache_prompt": False, "stream": False, "ignore_eos": True, "n_probs": a.top}
+    if a.model:
+        body["model"] = a.model
+    headers = {"Content-Type": "application/json"}
+    if a.key_file:
+        key = next(l.strip() for l in open(a.key_file) if l.strip() and not l.startswith("#"))
+        headers["Authorization"] = "Bearer " + key
     req = urllib.request.Request(f"http://127.0.0.1:{a.port}/completion", data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
+                                 headers=headers)
     with urllib.request.urlopen(req, timeout=1800) as r:
         data = json.load(r)
     steps = []

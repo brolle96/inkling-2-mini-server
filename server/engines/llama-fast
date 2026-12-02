@@ -1,0 +1,12 @@
+#!/bin/bash
+# Engine starter: our patched llama.cpp, the build Inkling runs on
+# (/ai/llama.cpp-fusion, build-cuda-vulkan-nomma: 4 upstream changes + our patches 1-11).
+#
+# The router runs this for menu entries with "engine = /ai/engines/llama-fast". Its arguments are the entry's
+# settings as the router renders them (address, port, name, model, every setting, then engine-args); engine-env
+# arrives as environment variables. Nothing here may print to stdout (see common.sh).
+source /ai/engines/common.sh
+perf_on
+wait_cards_empty || exit 1
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json   # AMD = Vulkan0, NVIDIA only as CUDA0
+exec /ai/llama.cpp-fusion/build-cuda-vulkan-nomma/bin/llama-server "$@"

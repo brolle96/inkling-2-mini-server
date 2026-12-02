@@ -1,0 +1,27 @@
+# Qwen3.8-Flash-Next, the uncensored 4-bit file with the 8-bit lookup table, on TokenWing.
+# Everything /ai/models/qwen-tokenwing passed (state of 30 Nov 2026) except the address, port, model and name,
+# which the router sets. Measured with these: reads 155-505 tok/s, writes about 22 tok/s at 196K context.
+# The menu entry adds MOE_STREAM_GUESS_HC_FUSED=1 MOE_STREAM_WARM=1 MOE_STREAM_VF_WRITE_MEMORY=1 (engine-env).
+# Why each setting: see the comments at the top of server/qwen-tokenwing.sh in the project repository.
+
+--device ROCm0,CUDA0 -ts 1,0 --load-mode dio -fit off -ngl 99
+-c 196608 -ctk q8_0 -ctv q8_0 -np 1 -t 12 -b 2048 -ub 2048 --cache-ram 0 --ctx-checkpoints 2
+--jinja --reasoning-format deepseek --temp 1.0 --top-k 20 --top-p 0.95 --min-p 0
+--moe-stream model --moe-stream-ram-free 5GiB
+--moe-stream-gpu-layers-device CUDA0=5,6
+--moe-stream-overlap 1 --moe-stream-pred-shared 1 --moe-stream-chunk-prefetch 512
+--moe-stream-gpu-waves 512 --moe-stream-io-wake chunk --moe-stream-promote 1 --moe-stream-guess-cap 2
+--moe-stream-policy decay --moe-stream-prompt-end recency --moe-stream-cpu-skip-zero 1
+--moe-stream-fused-route 1 --moe-stream-cpu-fuse 1 --moe-stream-gpu-share-q8 1
+--moe-stream-cpu-dispatch 1 --moe-stream-plan 1 --moe-stream-drop-stale 1 --moe-stream-needed-early 1
+--moe-stream-lookahead 1 --moe-stream-proj-ready 1 --moe-stream-wordstart 2
+--moe-stream-protect-named 1 --moe-stream-guess-inflight 4 --moe-stream-vram-free 200MiB
+--moe-stream-gpu-skip-zero 1 --moe-stream-vram-follow 1 --moe-stream-vram-parallel 1
+--moe-stream-vram-copyback 1 --moe-stream-async-h2d 0 --moe-stream-layer-major 1
+--moe-stream-layer-major-batch 32768 --moe-stream-wave-plan 1
+--moe-stream-read-ahead 1 --moe-stream-idle-load 2 --moe-stream-window 0 --moe-stream-vram-end-fill 1
+--moe-stream-prompt-defer 1 --moe-stream-gpu-wave-skip-zero 1 --moe-stream-prompt-split 1
+--moe-stream-vram-lend-prompt 1 --moe-stream-cpu-down-scale 1 --moe-stream-cpu-topk 1
+--moe-stream-cpu-q8-tiled 1 --moe-stream-cpu-fa 1 --moe-stream-cpu-mmid-merge 1 --moe-stream-cpu-iqk 8
+--moe-stream-ple-late 1 --moe-stream-hc-share 1 --moe-stream-rs-window 1 --moe-stream-rs-inplace 1
+--moe-stream-hip-mmvq 1 --moe-stream-hc-silu 1 --moe-stream-hc-q8 1 --moe-stream-hip-sync 1

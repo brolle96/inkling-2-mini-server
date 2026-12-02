@@ -1,0 +1,109 @@
+#!/bin/bash
+# ai: short commands for the AI server's model router (service ai-router, port 9931).
+#
+#   ai                  is the router running, which model is loaded, how full the cards are
+#   ai list             the menu: every name, its short names, which one is loaded
+#   ai load NAME        load a model now (full or short name, e.g. ai load deepseek); waits until it is ready
+#   ai unload           unload the loaded model and free the cards; the router keeps running
+#   ai reload           read models.ini again after an edit
+#   ai on | off | restart   start, stop or restart the router (systemctl start|stop|restart ai-router)
+#   ai log [N | -f]     the last N lines of the router's log (default 40), or follow it live
+#
+# Installed on the server as /usr/local/bin/ai. AI_PORT=9941 ai ... talks to a test router instead.
+# The key is read from /ai/models/api-keys.txt and handed to curl through a file descriptor, so it never appears
+# on a command line.
+set -uo pipefail
+PORT=${AI_PORT:-9931}
+URL=http://127.0.0.1:$PORT
+KEY_FILE=/ai/models/api-keys.txt
+
+auth() { printf 'Authorization: Bearer %s\n' "$(sed -e 's/[[:space:]]*$//' -e '/^#/d' -e '/^$/d' "$KEY_FILE" | head -n1)"; }
+get()  { curl -s -m "${2:-15}" -H @<(auth) "$URL$1"; }
+post() { curl -s -m "${3:-15}" -H @<(auth) -H 'Content-Type: application/json' -d "$2" "$URL$1"; }
+
+# the menu as lines: name <TAB> status <TAB> short names
+menu() {
+    J="$(get /models)" python3 -I - <<'PY'
+import json, os, re
+try:
+    d = json.loads(os.environ["J"])
+except Exception:
+    raise SystemExit("the router does not answer on this port")
+for m in d.get("data", []):
+    st = m.get("status", {})
+    st = st.get("value", "?") if isinstance(st, dict) else str(st)
+    al = m.get("aliases") or []
+    if not al and isinstance(m.get("status"), dict):
+        hit = re.search(r"^alias = (.*)$", m["status"].get("preset", ""), re.M)
+        al = [a.strip() for a in hit.group(1).split(",")] if hit else []
+    print(f"{m.get('id')}\t{st}\t{', '.join(al)}")
+PY
+}
+
+cards() {
+    local c amd=?
+    for c in /sys/class/drm/card*/device; do
+        [ "$(cat "$c/vendor" 2>/dev/null)" = 0x1002 ] && amd=$(( $(cat "$c/mem_info_vram_used") / 1048576 ))
+    done
+    echo "cards:  AMD $amd of 16368 MiB, NVIDIA $(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | tr -d ' ') of 5758 MiB"
+}
+
+case "${1:-status}" in
+status)
+    if [ "$PORT" = 9931 ]; then
+        echo "router: $(systemctl is-active ai-router 2>/dev/null) (service ai-router), port $PORT"
+    else
+        echo "router: port $PORT"
+    fi
+    if [ "$(get /health 5)" = '{"status":"ok"}' ]; then
+        loaded=$(menu | awk -F'\t' '$2 != "unloaded" {print $1 " (" $2 ")"}')
+        echo "model:  ${loaded:-none loaded}"
+    else
+        echo "model:  - (the router does not answer)"
+    fi
+    cards
+    ;;
+list)
+    menu | awk -F'\t' 'BEGIN {printf "%-30s %-10s %s\n", "NAME", "STATUS", "SHORT NAMES"} {printf "%-30s %-10s %s\n", $1, $2, $3}'
+    ;;
+load)
+    [ -n "${2:-}" ] || { echo "usage: ai load NAME   (see ai list)"; exit 1; }
+    r=$(post /models/load "{\"model\": \"$2\"}")
+    case "$r" in *'"success":true'*|*'already running'*) ;; *) echo "$r"; exit 1 ;; esac
+    printf "loading %s " "$2"
+    for _ in $(seq 1 300); do
+        st=$(menu | awk -F'\t' -v n="$2" '$1 == n || index(", " $3 ", ", ", " n ", ") {print $2}')
+        case "$st" in
+            loaded) echo " ready"; cards; exit 0 ;;
+            unloaded) echo " failed: see ai log"; exit 1 ;;
+        esac
+        printf "."
+        sleep 2
+    done
+    echo " still not ready after 10 minutes: see ai log"
+    exit 1
+    ;;
+unload)
+    any=0
+    while IFS=$'\t' read -r name st _; do
+        [ "$st" = unloaded ] && continue
+        any=1
+        echo "unloading $name: $(post /models/unload "{\"model\": \"$name\"}" 120)"
+    done < <(menu)
+    [ "$any" = 1 ] || echo "nothing loaded"
+    ;;
+reload)
+    get "/models?reload=1" 60 > /dev/null && echo "menu read again" && "$0" list
+    ;;
+on|off|restart)
+    declare -A verb=([on]=start [off]=stop [restart]=restart)
+    systemctl "${verb[$1]}" ai-router && echo "ai-router: $(systemctl is-active ai-router)"
+    ;;
+log)
+    if [ "${2:-}" = -f ]; then journalctl -u ai-router -f; else journalctl -u ai-router -n "${2:-40}" --no-pager; fi
+    ;;
+*)
+    sed -n '3,12p' "$0" | sed 's/^# \{0,1\}//'
+    exit 1
+    ;;
+esac

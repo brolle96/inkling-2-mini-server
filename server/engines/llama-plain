@@ -1,0 +1,11 @@
+#!/bin/bash
+# Engine starter: plain llama.cpp as published (/ai/llama.cpp, build-cuda-vulkan, upstream 8e23278c7, no changes).
+# The first engine to try a new model on; also the fallback if a model misbehaves on our patched build.
+#
+# The router runs this for menu entries with "engine = /ai/engines/llama-plain" (see llama-fast for how the
+# arguments arrive). Nothing here may print to stdout (see common.sh).
+source /ai/engines/common.sh
+perf_on
+wait_cards_empty || exit 1
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json   # AMD = Vulkan0, NVIDIA only as CUDA0
+exec /ai/llama.cpp/build-cuda-vulkan/bin/llama-server "$@"

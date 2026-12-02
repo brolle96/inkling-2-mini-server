@@ -1,0 +1,40 @@
+# The AI server's model router: llama-server in router mode on port 9931, started at every boot.
+# Installed on the server as /etc/systemd/system/ai-router.service
+#
+#   ai                         status (short for the lines below)
+#   systemctl status ai-router is it running
+#   systemctl restart ai-router   (ai restart)
+#   systemctl stop ai-router      (ai off; it then stays off until ai on or the next boot)
+#   journalctl -u ai-router    its log, including the output of the model it runs (ai log)
+#
+# The script is started through bash so that it runs with SELinux enforcing (as ai-perf-mode does): the files in
+# /ai carry the generic default_t label, which systemd may not execute directly.
+#
+# Stopping: systemd sends SIGTERM to the router only (KillMode=mixed); the router stops its model and waits for it
+# (stop-timeout in the menu, 60 s for TokenWing). Whatever still runs after TimeoutStopSec is killed. Because the
+# model runs inside this service, a crashed router never leaves a model holding the cards.
+#
+# Memory: the limit the TokenWing launchers used (all memory minus 3 GiB, no swap) now covers the router and its
+# model together: 46.9 GiB - 3 GiB = 43.9 GiB = 44954M on this machine.
+
+[Unit]
+Description=AI server model router (llama.cpp, port 9931)
+RequiresMountsFor=/ai/models
+Wants=network-online.target
+After=network-online.target ai-perf-mode.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/bash /ai/models/run-server
+WorkingDirectory=/ai/models
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=90
+MemoryMax=44954M
+MemorySwapMax=0
+
+[Install]
+WantedBy=multi-user.target

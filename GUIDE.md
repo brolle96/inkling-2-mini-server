@@ -215,46 +215,49 @@ Use `build-cuda-vulkan` and **pin devices explicitly**:
 
 Applies per run, not per build. The q8_0-q8_0 FA kernels are compiled in (see §3.4).
 
-### 4.3 The router script: `/ai/models/run-server`
+### 4.3 The router: service `ai-router` (since 2 Dec 2026)
 
-The recommended entry point. It starts the **model-router** (multi-model server) on port
-**9931**, reads the preset file `/ai/models/models.ini`, and picks the right prebuilt binary
-and device list per mode.
+Every model is served by one program: llama.cpp's `llama-server` in **router mode on port 9931**, started at every
+boot by the systemd service `ai-router` (`/etc/systemd/system/ai-router.service`, which runs `/ai/models/run-server`).
+It reads the menu `/ai/models/models.ini`, starts the model a request names (`"model": "..."`), and first stops the
+loaded one (one model at a time, `--models-max 1`). Each menu entry names the program that starts it
+(`engine = /ai/engines/<starter>`, our router patch 12), so the fast builds and TokenWing run through it too.
+How it was built and tested: §6.0e.
 
 ```bash
-cd /ai/models
-./run-server            # default: BOTH GPUs — NVIDIA via CUDA + AMD via Vulkan
-./run-server cuda       # NVIDIA GTX 1660 SUPER only (CUDA backend)
-./run-server vulkan     # AMD RX 6950 XT only (Vulkan/RADV backend)
-./run-server hip        # AMD RX 6950 XT only (ROCm/HIP backend)
+ai                  # is the router running, which model is loaded, how full the cards are
+ai list             # the menu: names, short names, which one is loaded
+ai load deepseek    # load a model now (full or short name)
+ai unload           # free the cards; the router keeps running
+ai reload           # read models.ini again after an edit
+ai off | ai on | ai restart
+ai log              # journalctl -u ai-router (the router's and the model's output)
 ```
 
-| Mode | Binary | `--device` | Cards used |
-|---|---|---|---|
-| *(default)* | `build-cuda-vulkan/bin/llama-server` | `CUDA0,Vulkan0` | NVIDIA (CUDA) + AMD (Vulkan) |
-| `cuda` | `build-cuda/bin/llama-server` | `CUDA0` | NVIDIA |
-| `vulkan` | `build-vulkan/bin/llama-server` | `Vulkan0` | AMD |
-| `hip` | `build-hip/bin/llama-server` | `ROCm0` | AMD |
+| Piece | Where |
+|---|---|
+| Router program | `/ai/llama.cpp-router/build-cuda-vulkan-nomma/bin/llama-server`: git worktree on branch `router-engines` (= `test-loads5` + patch 12), built by `/ai/llama.cpp-router/build_router.sh` |
+| Start script | `/ai/models/run-server`. By hand only after `ai off` (same port). A test router next to the daily one: `PORT=9941 PRESET=/path/menu.ini /ai/models/run-server` |
+| Menu | `/ai/models/models.ini`: one entry per model or set-up; the file's header explains the format |
+| Starters | `/ai/engines/llama-fast` (patched llama.cpp, Inkling's build), `llama-plain` (stock llama.cpp), `tokenwing` (TokenWing; its settings in `/ai/engines/flags/<set>.txt`), shared code in `common.sh` |
+| Old single-card modes | `./run-server cuda \| vulkan \| hip`: the stock router with the old menu `/ai/models/models-legacy.ini` (the stock router cannot read the new menu) |
+| Launchers | `inkling-196k`, `qwen-tokenwing`, `deepseek-tokenwing` still work for tests (`PORT=9942 HOST=127.0.0.1 ...`), but only while the router has no model loaded (`ai unload`) |
 
 Notes:
+- **Router settings reach every model.** `arg.cpp` applies the router's command line after the menu's values and
+  passes it to every model it starts. `run-server` therefore passes only `--host`, `--port`, `--models-max`; model
+  settings live in the menu (`[*]` holds only `parallel = 1`, which every model uses).
 - Without help, the **NVIDIA card would appear twice** (once as `CUDA0`, once as a Vulkan device), and the
-  order of the Vulkan devices changes between boots. The script therefore sets `VK_DRIVER_FILES` so that only
-  the AMD card is a Vulkan device (see the device-name note at the top of this guide).
-- `--split-mode layer` is passed explicitly (it is also the upstream default).
+  order of the Vulkan devices changes between boots. `run-server` and the llama starters therefore set
+  `VK_DRIVER_FILES` so that only the AMD card is a Vulkan device (see the device-name note at the top of this guide).
 - **Auth**: the API key lives in `/ai/models/api-keys.txt` and is exported as
   `LLAMA_API_KEY` — the router does **not** forward `--api-key-file` to the per-model child
   servers, only the environment is inherited. Do not also pass `--api-key-file` (both
   handlers append, so keys would accumulate instead of being replaced).
-- Presets are loaded on demand: request a model by its alias, e.g.
-  `{"model": "Qwen-35b"}`. `load-mode = none` keeps a model unloaded until requested.
-
-Models on this box (`/ai/models/`):
-
-| Preset alias | File |
-|---|---|
-| `Qwen-35b`, `Qwen-35b-long` | `Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` |
-| `Qwen-35b-uncensored`, `Qwen-35b-unc-long` | `Qwen3.6-35B-A3B-uncensored-heretic-Q4_K_M.gguf` |
-| `Ornith 1.5-35B` | `Ornith-1.5-35B-Abliterated-Q4_K_M.gguf` |
+- **stdout of a model process is the router's command channel** (`cmd_child_to_router:state:...`): a starter may
+  only write to stderr, and ends with `exec`.
+- Clients: anything on the home network, plain HTTP, `Authorization: Bearer <key>` (or `X-Api-Key`); without the
+  key only `/health` and the web page answer. The firewall (zone FedoraServer) lets in 9931, SSH and Cockpit (9090).
 
 ### 4.4 Per-GPU benchmarks
 
@@ -305,6 +308,9 @@ instead of uploading them (faster when host RAM reads beat PCIe uploads).
 
 | Task | Command |
 |---|---|
+| Router: status, switch model | `ai`, `ai list`, `ai load NAME`, `ai unload` (§4.3) |
+| Router: log, restart | `ai log`, `ai restart` (= `journalctl -u ai-router`, `systemctl restart ai-router`) |
+| Add a model | copy an entry in `/ai/models/models.ini`, change name/alias/model, `ai reload`; on the Mac `scripts/sync-opencode-models.py` |
 | Update llama.cpp & rebuild | `cd /ai/llama.cpp && git pull && /ai/build-all.sh` (ccache makes this fast) |
 | NVIDIA driver after kernel update | usually automatic (akmods); else `sudo akmods && sudo dracut --force && reboot` |
 | Check NVIDIA | `nvidia-smi` |
@@ -325,6 +331,7 @@ instead of uploading them (faster when host RAM reads beat PCIe uploads).
 ## 6. Performance Work Log
 
 > This section is the running record of tuning work on this box. Newest status first, then the details.
+> **Newest: §6.0e (2 Dec 2026): one router for every model, started at boot (service `ai-router`).**
 > All speeds are tokens per second: **read** = taking in the prompt, **write** = producing text.
 > Raw numbers and the test scripts live in the project folder on the Mac (`bench/results.md`, `bench/bench.py`,
 > `bench/bench_chat.py`, `bench/start-test.sh`).
@@ -852,6 +859,83 @@ Ruled out this morning: a faster top-k (off with these defaults, and slower on r
 placement (18 to 22 on the 1660 is the best for the memory there is: `layer_bytes.py`), moving one more layer to
 the AMD card (0.49 GB free, a layer needs 0.58), CUDA graphs (0.1 ms), the 1660's clocks (at the top while it
 works). Measuring tools and switches: `bench/inkling-token/README.md`.
+
+### 6.0e One router for every model (2 Dec 2026)
+
+**The owner's request:** the fastest version of each model as the default, switching models inside OpenCode without
+any extra work, and easy to add models and custom set-ups. **Before:** the daily router ran the stock build (Inkling at
+14 tok/s through it), was started by hand inside an SSH session, and every fast version needed its launcher script,
+typed over SSH after stopping whatever ran. On 2 Dec the router stopped at 11:26:49, when the SSH session that had
+started it the evening before closed. (The server had restarted on 1 Dec at about 20:10 and got a new network
+address; the address is kept out of this guide.)
+
+**What was built** (project repository branch `router-engine-switching`):
+1. **Router patch 12** (`patches/0012-server-router-engine-per-model.patch`): three preset-only options, `engine`
+   (the program that starts a model), `engine-env` (extra environment) and `engine-args` (extra arguments appended
+   unchecked). Like `stop-timeout` they are never passed on as arguments. Tree `/ai/llama.cpp-router` (worktree,
+   branch `router-engines` on `test-loads5`, commit `6840cf74c`), built by `build_router.sh` in 1 min 46 s.
+2. **Starters** in `/ai/engines`: `llama-fast`, `llama-plain`, `tokenwing` and `common.sh`. Each one checks
+   full-performance mode, waits up to 30 s until the cards are free (AMD under 1,024 MiB, NVIDIA under 512 MiB;
+   idle is 16 and 1 to 4 MiB) and refuses to start otherwise, then `exec`s the engine. TokenWing's settings are in
+   flag sets (`flags/qwen38.txt`, `flags/deepseek41.txt`), copied from the launchers and compared token by token;
+   they come first on the command line, so an entry's own settings and engine-args win (custom set-ups).
+3. **The menu** `/ai/models/models.ini`: the 8 models of OpenCode's list with short names (`inkling`, `inkling-unc`,
+   `qwen38`, `deepseek`, `deepseek-full`, `qwen35`, `qwen35-unc`, `ornith`). The `-long` entries and the slow
+   Inkling entry are gone; the old menu is `models-legacy.ini`.
+4. **The service** `ai-router` (enabled): started through bash (SELinux enforcing, files in `/ai` are `default_t`),
+   `Restart=always`, `KillMode=mixed`, `TimeoutStopSec=90`, `MemoryMax=44954M`, `MemorySwapMax=0` (the TokenWing
+   launchers' limit, all memory minus 3 GiB, now for the router and its model together; TokenWing processes still
+   set `oom_score_adj` 900).
+5. **`ai`** (`/usr/local/bin/ai`), see §4.3. The key reaches curl through a file descriptor, never a command line.
+6. **On the Mac:** `scripts/sync-opencode-models.py` fills OpenCode's model list for provider `llama` from the menu
+   and adds `timeout` / `headerTimeout` (30 min) and `chunkTimeout` (10 min), the values of the Bonsai provider.
+   `bench/probe_tokens.py` got `--key-file` and `--model` (for the router).
+
+**Checks, all on 2 Dec:**
+- TokenWing's server speaks the router's child protocol: the same command strings, and its states are a subset of
+  the router's (the router stops on purpose at an unknown state).
+- Each model started through the router against the same model started by its launcher: the same program, the same
+  settings and the same environment (normalised `/proc/<pid>/cmdline` and `environ`), for Inkling, Qwen3.8,
+  DeepSeek Coder and DeepSeek Full. Qwen 3.6 (both) and Ornith: the same as under the old router.
+- Speed, `bench/bench.py` (2,330-token prompt, 256 tokens written, temperature 0), launcher against router:
+
+| Model | Launcher read / write | Router read / write | Note |
+|---|---|---|---|
+| Inkling 2 Mini | 823.6 / 66.2 | 827.4 / 66.2 | same output, `f64a2a77aa` |
+| Qwen3.8-Flash-Next | 155.4 / 17.9 | 157.9 / 19.9 | TokenWing varies 16.8 to 21 between runs |
+| DeepSeek Coder | 160.4 / 17.6 | 163.6 / 19.7 | 2 runs each |
+| DeepSeek Full | | 16 / 5.0 | short prompt; answers |
+
+- Loading through the router, including stopping the previous model: Inkling 6 s, Qwen 3.6 12 to 14 s,
+  Qwen3.8 25 s, DeepSeek 24 to 26 s.
+- Robustness: the router killed hard (`kill -9`) with Inkling loaded: the model process gone after 1 s, the cards
+  empty, the router back after 7 s. The service stopped while Qwen3.8 was loading: 1 s, nothing left on the cards.
+- OpenCode end to end (`opencode run -m llama/<name>`): Inkling answered in 21 s, then DeepSeek in 88 s (the switch
+  plus reading OpenCode's ~10,000-token instructions).
+
+**Open decision for the owner: Qwen 3.6 and Ornith on the patched build.** They stay on `llama-plain` for now.
+On `llama-fast` (same settings) they read much faster and write a little faster: Qwen 3.6 597 → 850 / 41.7 → 43.1,
+uncensored 718 → 1,079 / 46.9 → 47.9, Ornith 639 → 942 / 43.2 → 44.3. Greedy text: Qwen 3.6 the same on prompt
+sizes 40 and 120, parts at token 142 of prompt size 10 on a near-tie (0.53 / 0.47); uncensored the same; Ornith
+differs. Against a full-precision run (stock build with `GGML_VK_DISABLE_F16=1`), top-candidate probability
+differences (`compare_probes.py`, 256 tokens):
+
+| Prompt size | Stock against reference | Patched against reference |
+|---|---|---|
+| 10 | same text to token 142; median 0.00015, 95% 0.016, max 0.045 | same text all 256; median 0.00013, 95% 0.021, max 0.041 |
+| 40 | all 256; median 0.00008, 95% 0.018, max 0.056 | all 256; median 0.00010, 95% 0.014, max **0.102** |
+| 120 | all 256; median 0.00006, 95% 0.014, max 0.065 | all 256; median 0.00007, 95% 0.018, max **0.123** |
+
+Typical differences are the same, but the largest single shift is about twice as large on two of three prompts, so
+it is not shown to be as accurate. Moving them is one line per entry (`engine = /ai/engines/llama-fast`).
+
+**Not done:** a real restart of the server (the address changed at the last one: reserve it in the home router
+first). The router has its own tree: when `/ai/llama.cpp-fusion` moves on, put patch 12 on the new branch and
+rebuild the router.
+
+**The way back**, if ever needed: `systemctl disable --now ai-router`, then
+`cp /ai/models/run-server.bak-2026-12-02 /ai/models/run-server` and
+`cp /ai/models/models.ini.bak-2026-12-02 /ai/models/models.ini`, and start `run-server` by hand as before.
 
 ### 6.1 Status at a glance (2026-11-28)
 
