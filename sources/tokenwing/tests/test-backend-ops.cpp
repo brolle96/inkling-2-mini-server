@@ -12389,6 +12389,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                                                             GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, n_kv_max));
         }
     }
+    // Sparse flash attention for prompt batches (the n_kv_max hint with many queries): the tile kernel's index-list mode, used by
+    // cards without matrix instructions (AMD RDNA2, NVIDIA before Volta and GTX 16xx). DeepSeek-V4.1's shape - head size 512, one
+    // K/V head for 8+ query heads, at most window + top-k = 640 visible rows per query - in tiles of 4 queries, a batch that is not
+    // a multiple of 4, with and without sinks, F16 and Q8_0 caches; and Flint's shape in tiles of 8 queries
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t nb : {64, 66, 512}) {
+            for (bool sinks : {false, true}) {
+                test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {8, 1}, 8192, nb, true, sinks, 0, 0, GGML_PREC_F32,
+                                                                type_KV, type_KV, {0, 1, 2, 3}, true, false, 640));
+            }
+        }
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {16, 1}, 16384, 64, true, true, 0, 0, GGML_PREC_F32,
+                                                        type_KV, type_KV, {0, 1, 2, 3}, true, false, 640));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {8, 1}, 32768, 72, true, false, 0, 0, GGML_PREC_F32,
+                                                        type_KV, type_KV, {0, 1, 2, 3}, true, false, 513));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 16384, 40, true, false, 0, 0, GGML_PREC_F32,
+                                                        type_KV, type_KV, {0, 1, 2, 3}, true, false, 513));
+    }
     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 113, 75, true, true, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
