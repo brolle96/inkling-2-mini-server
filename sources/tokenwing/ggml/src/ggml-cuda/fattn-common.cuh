@@ -723,8 +723,11 @@ static __global__ void flash_attn_mask_to_KV_max(
     KV_max[sequence*ne31 + jt] = KV_max_sj;
 }
 
+// scratch: ggml_cuda_flash_attn_ext_compact_mask_n_scratch(mask, ncols1) ints per list (0: none needed), or nullptr
+size_t ggml_cuda_flash_attn_ext_compact_mask_n_scratch(const ggml_tensor * mask, int32_t ncols1);
 void ggml_cuda_flash_attn_ext_compact_mask(
-        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream,
+        int32_t * scratch = nullptr);
 
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
@@ -1117,8 +1120,11 @@ void launch_fattn(
 
         const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
 
-        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+        // (behind the lists and their lengths: the scratch of the compaction, where it wants one)
+        const size_t n_scratch = ggml_cuda_flash_attn_ext_compact_mask_n_scratch(mask, ncols1);
+        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists + n_scratch*n_lists);
+        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream,
+            n_scratch > 0 ? KV_max.ptr + size_t(n_kv_max)*n_lists + n_lists : nullptr);
     }
 
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
