@@ -876,6 +876,10 @@ works). Measuring tools and switches: `bench/inkling-token/README.md`.
 > where the router is built (`/ai/llama.cpp-router/build-cuda-vulkan-nomma/bin/llama-server` in the first install).
 > Since 2 Dec the engine sources are in this repository (`sources/`, see 6.3a): `sources/llama.cpp` one commit before
 > patch 12 is exactly the Inkling engine that runs, and `sources/tokenwing` is exactly the TokenWing that runs.
+> `scripts/build-engines.sh` builds both, as any user, with the options of the running builds (read from their
+> `CMakeCache.txt`; `--dry-run` shows the commands); the results are `sources/llama.cpp/build/bin/llama-server` and
+> `sources/tokenwing/build/bin/llama-server`. The starters in `server/engines/` still name the old build paths under
+> `/ai`; point them at these when installing.
 > Not restorable: the launcher logs and TokenWing's learned usage files (`*.usage.json`, `*.wm` next to Qwen3.8 and
 > both DeepSeek models) were updated by the test runs of that day, as by any use.
 
