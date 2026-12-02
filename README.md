@@ -59,7 +59,9 @@ Refresh the mirrored guide and config files from the server:
 scripts/pull-from-server.sh
 ```
 
-The patched sources are in `sources/`, so a clone of this repository is enough to build the engines. To recreate the
+The patched sources are in `sources/`, so a clone of this repository is enough to build the engines. On the server,
+as a normal user, `scripts/build-engines.sh` builds both with the options of the running builds (`--dry-run` shows
+the commands, `llama` or `tokenwing` builds one). To recreate the
 patched llama.cpp tree on the server from the patch files instead, in a new folder:
 
 ```bash
