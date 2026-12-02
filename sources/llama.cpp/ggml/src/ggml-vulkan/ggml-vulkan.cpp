@@ -4190,6 +4190,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_l2_clip_f32,        "inkling2_l2_clip_f32",        inkling2_l2_clip_f32_len,        inkling2_l2_clip_f32_data,        "main", 4, sizeof(vk_op_inkling2_l2_clip_push_constants),        {1,   1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_short_conv_f32,     "inkling2_short_conv_f32",     inkling2_short_conv_f32_len,     inkling2_short_conv_f32_data,     "main", 7, sizeof(vk_op_inkling2_short_conv_push_constants),     {128, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_depth_mix_f32,      "inkling2_depth_mix_f32",      inkling2_depth_mix_f32_len,      inkling2_depth_mix_f32_data,      "main", 4, sizeof(vk_op_inkling2_depth_mix_push_constants),      {1,   1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_inkling2_depth_mix4_f32,     "inkling2_depth_mix4_f32",     inkling2_depth_mix4_f32_len,     inkling2_depth_mix4_f32_data,     "main", 4, sizeof(vk_op_inkling2_depth_mix_push_constants),      {1,   1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_down_f32, "inkling2_loop_ctrl_down_f32", inkling2_loop_ctrl_down_f32_len, inkling2_loop_ctrl_down_f32_data, "main", 4, sizeof(vk_op_inkling2_loop_ctrl_down_push_constants), {1,   1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_up_f32,   "inkling2_loop_ctrl_up_f32",   inkling2_loop_ctrl_up_f32_len,   inkling2_loop_ctrl_up_f32_data,   "main", 6, sizeof(vk_op_inkling2_loop_ctrl_up_push_constants),   {8,   1, 1}, {}, 1);
 
@@ -13405,9 +13406,6 @@ static void ggml_vk_inkling2_dispatch_fused(ggml_backend_vk_context * ctx, vk_co
         const ggml_tensor * cur      = has_norm ? node->src[0] : cc->src[1];
         const ggml_tensor * query    = has_rep ? rep->src[0] : mm1->src[1];
 
-        vk_pipeline pipeline = ctx->device->pipeline_inkling2_depth_mix_f32;
-        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-
         vk_subbuffer st_buf = ggml_vk_tensor_subbuffer(ctx, stack, true);
         vk_subbuffer cu_buf = ggml_vk_tensor_subbuffer(ctx, cur, true);
         vk_subbuffer q_buf  = ggml_vk_tensor_subbuffer(ctx, query, true);
@@ -13429,6 +13427,14 @@ static void ggml_vk_inkling2_dispatch_fused(ggml_backend_vk_context * ctx, vk_co
         pc.norm_cur  = has_norm ? 1u : 0u;
         pc.eps       = has_norm ? ggml_get_op_params_f32(node, 0) : 0.0f;
         pc.scale     = ggml_get_op_params_f32(sm, 0);
+
+        // The vec4 shader reads 4 elements with one load: about half the time of the scalar one for n_embd 2304
+        // (4.5 against 10.1 us on Navi 21). It needs a row length, offsets and strides in whole vec4 units.
+        static const bool mix4_on = getenv("GGML_VK_INKLING2_NO_MIX4") == nullptr; // switch for comparisons
+        const bool mix4 = mix4_on && pc.n % 4 == 0 &&
+            ((pc.stack_off | pc.cur_off | pc.query_off | pc.stack_s1 | pc.stack_s2 | pc.cur_s1 | pc.query_s1) & 3u) == 0;
+        vk_pipeline pipeline = mix4 ? ctx->device->pipeline_inkling2_depth_mix4_f32 : ctx->device->pipeline_inkling2_depth_mix_f32;
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { st_buf, cu_buf, q_buf, d_buf }, pc, { pc.Q, pc.T, 1u });
         break;

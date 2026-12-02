@@ -12160,6 +12160,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_depth_mix(2304, 5, 3, T, true));
         test_cases.emplace_back(new test_depth_mix(100, 2, 2, T));
+        test_cases.emplace_back(new test_depth_mix(102, 2, 2, T));  // not a multiple of 4: scalar shader
+        test_cases.emplace_back(new test_depth_mix(5000, 3, 2, T)); // more than one round of the vec4 shader
+        test_cases.emplace_back(new test_depth_mix(4100, 16, 1, T));
     }
     for (int64_t T : { 1, 4, 8 }) {
         test_cases.emplace_back(new test_loop_ctrl(2304, 64, T));
