@@ -449,6 +449,7 @@ struct llama_moe_stream_layer {
     std::vector<int32_t>  el_drop_e;      // experts a give-back dropped (refill candidates; most recent last)
     std::vector<float>    el_drop_v;      // their keep values when dropped
     std::vector<uint8_t>  el_refill;      // [cap + n_zero] the slot's read is a take-back's refill (q_refill, the lowest read priority)
+    std::vector<uint8_t>  wm_reload;      // [cap + n_zero] the slot's read is a writing-memory reload (wm_ram_reload): its keep value is its own once it lands
     // A ghost list (the last gh_cap experts evicted in decode words: a needed read of one = one more slot would have saved
     // it) and a victim zone (the zone_n least valuable residents at the last check: a hit on one = one fewer slot would have
     // cost it); both counted per check and averaged over --moe-stream-share-opts half
@@ -1173,6 +1174,7 @@ struct llama_moe_stream {
         int32_t src = -1;                // the RAM slot the copy reads (marked; -1 = none: the fixed mode reads at the switch)
         bool    marked = false;
         bool    queued = false;          // the uploader copies it (a READY source at the tick)
+        bool    ssd = false;             // real mode, writing memory: no RAM copy - the uploader reads the expert from the experts file
         int32_t delay = 0;               // MOE_STREAM_TEST_VF_DELAY_SWITCH: call starts left before the switch may happen
         std::atomic<bool> done{false};   // the copy has landed in the place
         // The leaving expert's copy-back into its RAM pool, done BEFORE the incoming copy writes the place
@@ -1458,6 +1460,10 @@ struct llama_moe_stream {
     // call (end_call), ranked by the call's prompt-end weights (p1_pe_w, the stand-in for the window's keep values) instead of VRAM follow's
     // counts; vf_rank_pe switches vf_fill_rank / vf_tick to those weights while it runs
     bool     vf_rank_pe = false;
+    bool          vf_wm_active() const;   // writing memory: prompt calls leave the follower's counts alone (llama-moe-stream.cpp)
+    void          wm_ram_reload();        // writing memory: the RAM pools get the replies' experts back at a prompt's end (mtx held)
+    int64_t       wm_n_calls = 0, wm_n_queued = 0, wm_n_landed = 0, wm_n_cand = 0;
+    static double vf_wm_prompt_scale();
     int64_t  n_end_fill = 0, n_end_fill_jobs = 0, n_end_tick_jobs = 0, n_end_fill_skip = 0;
     uint64_t vf_key(const llama_moe_stream_layer & sl, uint32_t e) const;   // the rank key (counts, or the prompt-end weights)
     void     end_fill();                                                     // mtx held, end_call of a complete prompt-end call
@@ -3293,6 +3299,14 @@ struct llama_moe_stream {
     mutable aligned_buf verify_buf;     // page-aligned scratch: the sidecar's bytes
     mutable aligned_buf verify_buf2;    // and the model's
     aligned_buf         vf_stage;       // VRAM follow: a sidecar read of an incoming expert (the fixed mode; O_DIRECT)
+    aligned_buf         vf_stage_up;    // the same for the uploader's own reads (writing memory: a fill job without a RAM copy)
+    int32_t             vf_fill_ssd_left = 0;   // fill jobs without a RAM copy this fill may still make
+    int64_t             vf_n_fill_ssd = 0;
+    int64_t             wm_fill_wait_us = 0, wm_fill_waits = 0;
+    bool                wm_loaded = false;      // the writing memory of an earlier run was read from its file (wm_load)
+    int64_t             wm_n_saves = 0;
+    void                wm_save();              // mtx held
+    void                wm_load();              // mtx held, once, after the usage table
     mutable std::vector<llama_file *> verify_files;  // one per model shard, opened on first use
     int64_t     n_verify = 0, bytes_verify = 0, t_verify_us = 0, n_verify_bad = 0;
     // A failed read is retried this many times (MOE_STREAM_READ_RETRIES, default 3) with this pause
