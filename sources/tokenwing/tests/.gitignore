@@ -1,0 +1,10 @@
+*
+!*.*
+!snapshots/
+!fusion/
+!llama-context/
+!quant-plugin/
+*.o
+ggml-common.h
+**/*.swp
+!peg-parser
