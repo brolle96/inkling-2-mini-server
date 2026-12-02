@@ -736,6 +736,8 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
             /* .repack_buffer_from_ptr  = */ ggml_backend_cpu_repack_buffer_from_ptr,
             /* .get_type_traits_cpu     = */ ggml_get_type_traits_cpu,
             /* .backend_is_cpu          = */ ggml_backend_is_cpu,
+            /* .warm_post               = */ ggml_cpu_warm_post,
+            /* .warm_stats              = */ ggml_cpu_warm_stats,
         };
         return (void *) const_cast<ggml_cpu_moe_api *>(&api);
     }

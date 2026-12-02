@@ -9646,11 +9646,98 @@ void llama_moe_stream::ne_loop() {
     }
 }
 
+
+// Cache warm-up (MOE_STREAM_WARM=1, our patch): the posted guess of layer il names the experts its nearest target layer
+// will probably pick. Those the processor will compute (in the RAM pool and ready, not held by a card) are posted to the
+// CPU backend, gate and up of every expert first, then down - the order the expert step reads them. mtx held (the helper).
+static int     g_warm_mode   = -1;
+static int64_t g_warm_cap    = 0;
+static int64_t g_warm_cnt[5] = { 0, 0, 0, 0, 0 };   // guesses, experts named, on a card, not in memory, posted
+// the experts last posted per target layer, and the reply word they were posted in; then: experts the processor computed
+// in a one-token call, and those of them that had been posted in the same word
+static int32_t g_warm_last_e[512][32];
+static int32_t g_warm_last_n[512];
+static int64_t g_warm_last_word[512];
+static int64_t g_warm_need = 0, g_warm_got = 0;
+
+static void warm_guess(llama_moe_stream_layer & nx, const int32_t * pred, int32_t width, int64_t word) {
+    const void * ptr[96];
+    size_t       len[96];
+    int32_t      slots[32];
+    int          ns = 0, n = 0;
+    g_warm_cnt[0] += 1;
+    for (int32_t k = 0; k < width && ns < 32; k++) {
+        const int32_t e = pred[k];
+        if (e < 0 || e >= (int32_t) nx.n_expert) {
+            continue;
+        }
+        g_warm_cnt[1] += 1;
+        if (nx.vx_held(e)) {
+            g_warm_cnt[2] += 1;
+            continue;
+        }
+        const int32_t s = nx.expert_slot[(size_t) e];
+        if (s < 0 || nx.slot_state[(size_t) s] != MOE_STREAM_SLOT_READY) {
+            g_warm_cnt[3] += 1;
+            continue;
+        }
+        if (nx.il >= 0 && nx.il < 512) {
+            g_warm_last_e[nx.il][ns] = e;
+        }
+        slots[ns++] = s;
+        g_warm_cnt[4] += 1;
+    }
+    if (nx.il >= 0 && nx.il < 512) {
+        g_warm_last_n[nx.il]    = ns;
+        g_warm_last_word[nx.il] = word;
+    }
+    int64_t total = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int j = 0; j < ns; j++) {
+            for (size_t p = pass == 0 ? 0 : 2; p < (pass == 0 ? 2u : 3u) && p < nx.weights.size(); p++) {
+                const llama_moe_stream_weight & w = nx.weights[p];
+                if (!w.pool || !w.pool->data || n >= 96 || total + (int64_t) w.pool->nb[2] > g_warm_cap) {
+                    continue;
+                }
+                ptr[n] = (const char *) w.pool->data + (size_t) slots[j]*w.pool->nb[2];
+                len[n] = w.pool->nb[2];
+                total += (int64_t) w.pool->nb[2];
+                n++;
+            }
+        }
+    }
+    llama_cpu_moe_api()->warm_post(ptr, len, n);
+}
+
 // Under the engine lock, the posted guess of layer il: skipped if its target has already started in this word
 // ("guess too late"), else exactly the plan-1 add code (prefetch_next's keep loop, the lateness counters' named marks, the goal counter,
 // the list adds, one reader wake per entry) - the add code is the same in both stages. mtx held.
 void llama_moe_stream::on_guess_ready(int32_t il) {
     llama_moe_stream_layer & sl = *layers[il];
+    if (g_warm_mode < 0) {
+        g_warm_mode = getenv("MOE_STREAM_WARM") ? atoi(getenv("MOE_STREAM_WARM")) : 0;
+        g_warm_cap  = (int64_t) (getenv("MOE_STREAM_WARM_MAX_MB") ? atoi(getenv("MOE_STREAM_WARM_MAX_MB")) : 20) << 20;
+    }
+    if (g_warm_mode > 0 && llama_cpu_moe_api()->size >= offsetof(ggml_cpu_moe_api, warm_stats) + sizeof(void *)) {
+        int32_t X = sl.pred_il;
+        if (la_on) {
+            int32_t wds[LOOKAHEAD_MAX];
+            X = la_targets(il, wds) > 0 ? il + wds[0] : -1;
+        }
+        if (X >= 0 && X < (int32_t) layers.size() && layers[X]) {
+            warm_guess(*layers[X], ne_slot(il), ne_width, sl.ne_post_word);
+            if (g_warm_cnt[0] % 11000 == 0) {
+                int64_t st[6] = { 0, 0, 0, 0, 0, 0 };
+                llama_cpu_moe_api()->warm_stats(st, 6);
+                fprintf(stderr, "warm test: %lld guesses, per guess: experts named %.2f, on a card %.2f, not in memory %.2f, posted %.2f | "
+                        "pieces posted %.1f, read %.1f (%.2f MB), dropped %.2f, not reached %.1f | of %lld experts the processor computed, %.1f %% were posted\n", (long long) g_warm_cnt[0],
+                        (double) g_warm_cnt[1]/g_warm_cnt[0], (double) g_warm_cnt[2]/g_warm_cnt[0], (double) g_warm_cnt[3]/g_warm_cnt[0],
+                        (double) g_warm_cnt[4]/g_warm_cnt[0], (double) st[1]/(double) std::max<int64_t>(1, st[0]), (double) st[2]/(double) std::max<int64_t>(1, st[0]),
+                        (double) st[3]/1e6/(double) std::max<int64_t>(1, st[0]), (double) st[4]/(double) std::max<int64_t>(1, st[0]), (double) st[5]/(double) std::max<int64_t>(1, st[0]),
+                        (long long) g_warm_need, 100.0*(double) g_warm_got/(double) std::max<int64_t>(1, g_warm_need));
+            }
+        }
+    }
     if (la_on) {
         // Exactly the direct path's adds (la_guesses: the entries, votes, live / dropped, pace, sort, mid-way), with the
         // N columns; a column whose target has started, or that a nearer guess for its target already passed, is skipped there
@@ -12716,6 +12803,17 @@ int64_t llama_moe_stream::remap_needed(llama_moe_stream_layer & sl, const int32_
                 continue;
             }
             sl.c().n_hit += 1;
+            if (g_warm_mode > 0 && decode_phase && n_tok == 1 && sl.il >= 0 && sl.il < 512) {
+                g_warm_need += 1;
+                if (g_warm_last_word[sl.il] == n_tok_outer) {
+                    for (int32_t wi = 0; wi < g_warm_last_n[sl.il]; wi++) {
+                        if (g_warm_last_e[sl.il][wi] == (int32_t) e) {
+                            g_warm_got += 1;
+                            break;
+                        }
+                    }
+                }
+            }
             idle_used(sl, s);
             if (sh_on && decode_phase && n_tok == 1 && sl.zone[e]) {
                 sl.zn_raw += 1;   // a hit in the victim zone - one fewer slot would have cost it

@@ -1707,6 +1707,173 @@ int ggml_cpu_get_q8_tiled(void) {
     return v;
 }
 
+
+// ===== test: read the chosen experts' bytes before the one-token expert steps compute (MOE_STREAM_TEST_TOUCH=1) =====
+static int ggml_tt_flag(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char * e = getenv("MOE_STREAM_TEST_TOUCH");
+        on = e ? atoi(e) : 0;
+    }
+    return on;
+}
+static _Atomic int64_t  g_tt_us[4];     // read before the fused step, the fused step, read before the down step, the down step
+static _Atomic int64_t  g_tt_bytes[2];  // bytes read before the fused / the down step
+static _Atomic int64_t  g_tt_n;
+static _Atomic uint64_t g_tt_sink;
+static inline uint64_t ggml_tt_touch(const char * p, size_t n) {
+    uint64_t s = 0;
+    for (size_t i = 0; i + 8 <= n; i += 64) {
+        uint64_t v;
+        memcpy(&v, p + i, 8);
+        s += v;
+    }
+    return s;
+}
+static void ggml_tt_print(void) {
+    const double n = (double) atomic_load_explicit(&g_tt_n, memory_order_relaxed);
+    if (n <= 0) {
+        return;
+    }
+    fprintf(stderr, "touch test: %.0f layers | fused step: read %.1f us (%.2f MB, %.1f GB/s), compute %.1f us | down step: read %.1f us (%.2f MB, %.1f GB/s), compute %.1f us\n", n,
+            atomic_load(&g_tt_us[0])/n, atomic_load(&g_tt_bytes[0])/n/1e6, atomic_load(&g_tt_bytes[0])/1e3/(double) MAX(1, atomic_load(&g_tt_us[0])), atomic_load(&g_tt_us[1])/n,
+            atomic_load(&g_tt_us[2])/n, atomic_load(&g_tt_bytes[1])/n/1e6, atomic_load(&g_tt_bytes[1])/1e3/(double) MAX(1, atomic_load(&g_tt_us[2])), atomic_load(&g_tt_us[3])/n);
+}
+
+
+// ===== cache warm-up of predicted experts (ggml_cpu_warm_post, see ggml-cpu.h) =====
+// A set of pieces (at most GGML_WARM_PIECE bytes each). gen is even while the set is complete and odd while the writer
+// rebuilds it; a worker reads a piece's place only between two equal even reads of gen, so it never reads a torn entry.
+#define GGML_WARM_MAX   768
+#define GGML_WARM_PIECE 65536
+static struct {
+    _Atomic uint32_t gen;
+    _Atomic int      next;
+    _Atomic int      n;
+    const char *     p[GGML_WARM_MAX];
+    uint32_t         bytes[GGML_WARM_MAX];
+} g_warm;
+static _Atomic int      g_warm_on = 0;
+static _Atomic int64_t  g_warm_stat[6];
+static _Atomic uint64_t g_warm_sink;
+static _Thread_local uint32_t t_warm_done = 0;
+
+static void ggml_warm_threads_start(void);
+static int g_warm_nthr;
+
+void ggml_cpu_warm_post(const void * const * p, const size_t * n, int count) {
+    const uint32_t g = atomic_load_explicit(&g_warm.gen, memory_order_relaxed);
+    const int n_old  = atomic_load_explicit(&g_warm.n, memory_order_relaxed);
+    const int next   = atomic_load_explicit(&g_warm.next, memory_order_relaxed);
+    if (next < n_old) {
+        atomic_fetch_add_explicit(&g_warm_stat[5], n_old - next, memory_order_relaxed);
+    }
+    atomic_store_explicit(&g_warm.gen, g + 1, memory_order_seq_cst);
+    int m = 0;
+    for (int i = 0; i < count && m < GGML_WARM_MAX; i++) {
+        const char * q = (const char *) p[i];
+        size_t left = n[i];
+        while (left > 0 && m < GGML_WARM_MAX) {
+            const size_t take = left < GGML_WARM_PIECE ? left : GGML_WARM_PIECE;
+            g_warm.p[m]     = q;
+            g_warm.bytes[m] = (uint32_t) take;
+            m++;
+            q    += take;
+            left -= take;
+        }
+    }
+    atomic_store_explicit(&g_warm.n, m, memory_order_relaxed);
+    atomic_store_explicit(&g_warm.next, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_warm.gen, g + 2, memory_order_seq_cst);
+    if (g_warm_nthr < 0) {
+        ggml_warm_threads_start();
+    }
+    atomic_store_explicit(&g_warm_on, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_warm_stat[0], 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_warm_stat[1], m, memory_order_relaxed);
+}
+
+static _Atomic int g_warm_busy   = 0;    // graph computes in progress
+static int         g_warm_during = 0;    // MOE_STREAM_WARM_BUSY=1: the reader threads also read while a graph is computed
+static int         g_warm_nthr   = -1;   // MOE_STREAM_WARM_THREADS (read at the first post)
+
+static void * ggml_warm_thread(void * arg) {
+    (void) arg;
+    uint32_t done = 0;
+    int64_t  idle = 0;
+    for (;;) {
+        const uint32_t g = atomic_load_explicit(&g_warm.gen, memory_order_acquire);
+        if ((g & 1) || g == done || (!g_warm_during && atomic_load_explicit(&g_warm_busy, memory_order_relaxed) > 0)) {
+            if (++idle < 200000) {
+                ggml_thread_cpu_relax();
+            } else {
+                usleep(idle < 2000000 ? 200 : 2000);   // nothing posted for a while: sleep between looks
+            }
+            continue;
+        }
+        idle = 0;
+        for (;;) {
+            if (!g_warm_during && atomic_load_explicit(&g_warm_busy, memory_order_relaxed) > 0) {
+                break;   // a graph started: its threads need the memory bus; come back for the rest after it
+            }
+            const int i = atomic_fetch_add_explicit(&g_warm.next, 1, memory_order_relaxed);
+            if (i < 0 || i >= atomic_load_explicit(&g_warm.n, memory_order_relaxed) || i >= GGML_WARM_MAX) {
+                if (atomic_load_explicit(&g_warm.gen, memory_order_acquire) == g) {
+                    done = g;
+                }
+                break;
+            }
+            const char *   q  = g_warm.p[i];
+            const uint32_t nb = g_warm.bytes[i];
+            if (atomic_load_explicit(&g_warm.gen, memory_order_acquire) != g) {
+                atomic_fetch_add_explicit(&g_warm_stat[4], 1, memory_order_relaxed);
+                break;
+            }
+            uint64_t sink = 0;
+            uint32_t e = 0;
+            for (uint32_t o = 0; o < nb; o += 4096) {
+                e = o + 4096 < nb ? o + 4096 : nb;
+                for (uint32_t j = o; j + 8 <= e; j += 64) {
+                    uint64_t v;
+                    memcpy(&v, q + j, 8);
+                    sink += v;
+                }
+                if (atomic_load_explicit(&g_warm.gen, memory_order_relaxed) != g) {
+                    break;
+                }
+            }
+            atomic_fetch_add_explicit(&g_warm_sink, sink, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_warm_stat[3], e, memory_order_relaxed);
+            if (e == nb) {
+                atomic_fetch_add_explicit(&g_warm_stat[2], 1, memory_order_relaxed);
+            }
+        }
+    }
+    return NULL;
+}
+
+static void ggml_warm_threads_start(void) {
+    const char * e = getenv("MOE_STREAM_WARM_THREADS");
+    g_warm_nthr   = e ? atoi(e) : 0;
+    g_warm_during = getenv("MOE_STREAM_WARM_BUSY") && atoi(getenv("MOE_STREAM_WARM_BUSY")) != 0;
+    if (g_warm_nthr > 16) {
+        g_warm_nthr = 16;
+    }
+    for (int i = 0; i < g_warm_nthr; i++) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, ggml_warm_thread, NULL) == 0) {
+            pthread_detach(t);
+        }
+    }
+    fprintf(stderr, "ggml_cpu_warm: %d reader threads%s\n", g_warm_nthr < 0 ? 0 : g_warm_nthr, g_warm_during ? " (also while a graph is computed)" : "");
+}
+
+void ggml_cpu_warm_stats(int64_t * out, int n) {
+    for (int i = 0; i < n && i < 6; i++) {
+        out[i] = atomic_load_explicit(&g_warm_stat[i], memory_order_relaxed);
+    }
+}
+
 // ik's expert split for one-token mul_mat_id (ggml_cpu_set_moe_dispatch, see ggml-cpu.h)
 static _Atomic int     g_ggml_cpu_moe_dispatch = 0;
 static int             g_ggml_cpu_handoff = 0;   // GGML_PROFILE_HANDOFF, set once in ggml_cpu_init
@@ -4137,7 +4304,34 @@ struct ggml_moe_fuse {
     bool  clamped;
     float cg_min, cg_max, cu_min, cu_max;
     int   n_nodes;                     // nodes covered, from node_n
+    const struct ggml_tensor * down;   // the pool of the down matmul that reads this step's output (MOE_STREAM_DOWN_PREFETCH), or NULL
 };
+
+// MOE_STREAM_DOWN_PREFETCH=1: the gate + up step prefetches the down weights of its experts, a row's share per row it computes
+static int ggml_moe_down_pf(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char * e = getenv("MOE_STREAM_DOWN_PREFETCH");
+        on = e ? atoi(e) : 0;
+    }
+    return on;
+}
+
+// the down matmul of a fused gate + up step: the next mul_mat_id that reads the step's output with the same ids
+static const struct ggml_tensor * ggml_moe_find_down(const struct ggml_cgraph * cgraph, int node_n, const struct ggml_moe_fuse * f) {
+    if (!ggml_moe_down_pf()) {
+        return NULL;
+    }
+    const struct ggml_tensor * ids = f->gate->src[2];
+    for (int i = node_n + f->n_nodes; i < cgraph->n_nodes && i < node_n + f->n_nodes + 16; i++) {
+        const struct ggml_tensor * t = cgraph->nodes[i];
+        if (t->op == GGML_OP_MUL_MAT_ID && t->src[1] == f->dst && t->src[2] == ids && t->src[0] && !t->src[0]->extra &&
+            t->src[0]->data && t->src[0]->ne[2] == f->gate->src[0]->ne[2]) {
+            return t->src[0];
+        }
+    }
+    return NULL;
+}
 
 // the two mul_mat_id must share input and ids, plain layouts, one token, rows in multiples of 16, and the step's own
 // limits must hold for this thread count (else the normal ops run: the step never aborts on a graph it accepted)
@@ -4172,6 +4366,7 @@ static GGML_HO_INLINE bool ggml_cpu_moe_up_gate_match(const struct ggml_cgraph *
     if (!params->threadpool->moe_fuse) {
         return false;
     }
+    f->down = NULL;   // set by the first pattern only
     const int nth = params->nth;
     struct ggml_tensor ** nd = cgraph->nodes + node_n;
     const int left = cgraph->n_nodes - node_n;
@@ -4185,6 +4380,7 @@ static GGML_HO_INLINE bool ggml_cpu_moe_up_gate_match(const struct ggml_cgraph *
         ggml_cpu_moe_pair_ok(nd[2]->src[0], nd[2]->src[1], nth) && nd[2]->type == GGML_TYPE_F32 && ggml_is_contiguous_1(nd[2])) {
         f->dst = nd[2]; f->gate = nd[2]->src[0]; f->up = nd[2]->src[1];
         f->clamped = false; f->n_nodes = 3;
+        f->down = ggml_moe_find_down(cgraph, node_n, f);
         return true;
     }
 
@@ -4324,6 +4520,31 @@ static void ggml_compute_forward_mul_mat_id_one_token(const struct ggml_compute_
     }
     ggml_barrier(params->threadpool);
 
+    const int tt = ggml_tt_flag();
+    int64_t tt_t1 = 0;
+    if (tt) {
+        const int64_t tt_t0 = ith == 0 ? ggml_time_us() : 0;
+        if (tt == 1) {
+            const int64_t rs = (nr0*ith)/nth, re = (nr0*(ith + 1))/nth;
+            uint64_t sink = 0;
+            int64_t  nb = 0;
+            for (int k = 0; k < n_ids; k++) {
+                if (id[k] >= zero_a) {
+                    continue;
+                }
+                sink += ggml_tt_touch((const char *) src0->data + (size_t) id[k]*nb02 + rs*nb01, (size_t) (re - rs)*nb01);
+                nb   += (re - rs)*(int64_t) nb01;
+            }
+            atomic_fetch_add_explicit(&g_tt_sink, sink, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_tt_bytes[1], nb, memory_order_relaxed);
+        }
+        ggml_barrier(params->threadpool);
+        if (ith == 0) {
+            tt_t1 = ggml_time_us();
+            atomic_fetch_add_explicit(&g_tt_us[2], tt_t1 - tt_t0, memory_order_relaxed);
+        }
+    }
+
     const int x4    = params->threadpool->mxfp4_x4;
     const int x4_pf = params->threadpool->mxfp4_x4_pf;
 #ifdef GGML_CPU_HAVE_MXFP4_X4
@@ -4366,6 +4587,15 @@ static void ggml_compute_forward_mul_mat_id_one_token(const struct ggml_compute_
         }
     }
 
+    if (tt) {
+        ggml_barrier(params->threadpool);
+        if (ith == 0) {
+            atomic_fetch_add_explicit(&g_tt_us[3], ggml_time_us() - tt_t1, memory_order_relaxed);
+            if (atomic_fetch_add_explicit(&g_tt_n, 1, memory_order_relaxed) % 2400 == 2399) {
+                ggml_tt_print();
+            }
+        }
+    }
     if (g_m11_cur.pending && ggml_m11_flag()) {   // this thread's end of the down op
         const int64_t te = ggml_time_us();
         ggml_m11_max(&g_m11_cur.d_end_max, te);
@@ -4479,6 +4709,32 @@ static void ggml_compute_forward_moe_up_gate_fused(
     }
     ggml_barrier(params->threadpool);
 
+    const int tt = ggml_tt_flag();
+    int64_t tt_t1 = 0;
+    if (tt) {
+        const int64_t tt_t0 = ith == 0 ? ggml_time_us() : 0;
+        if (tt == 1) {
+            const int64_t rs = (nr0*ith)/nth, re = (nr0*(ith + 1))/nth;
+            uint64_t sink = 0;
+            int64_t  nb = 0;
+            for (int k = 0; k < n_ids; k++) {
+                if (id[k] >= zero_a) {
+                    continue;
+                }
+                sink += ggml_tt_touch((const char *) ag->data + (size_t) id[k]*nb02 + rs*nb01, (size_t) (re - rs)*nb01);
+                sink += ggml_tt_touch((const char *) au->data + (size_t) id[k]*nb02 + rs*nb01, (size_t) (re - rs)*nb01);
+                nb   += 2*(re - rs)*(int64_t) nb01;
+            }
+            atomic_fetch_add_explicit(&g_tt_sink, sink, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_tt_bytes[0], nb, memory_order_relaxed);
+        }
+        ggml_barrier(params->threadpool);
+        if (ith == 0) {
+            tt_t1 = ggml_time_us();
+            atomic_fetch_add_explicit(&g_tt_us[0], tt_t1 - tt_t0, memory_order_relaxed);
+        }
+    }
+
     float tg[4096];   // gate and up rows of one chunk
     float tu[4096];
     GGML_ASSERT(dr <= 4096);
@@ -4518,6 +4774,9 @@ static void ggml_compute_forward_moe_up_gate_fused(
         }
         const char * pg = (const char *) ag->data + (size_t) a*nb02;
         const char * pu = (const char *) au->data + (size_t) a*nb02;
+        // the same expert's down weights, a row's share of them per gate / up row (the down step reads them next)
+        const char * pd    = f->down ? (const char *) f->down->data + (size_t) a*f->down->nb[2] : NULL;
+        const size_t pd_sz = f->down ? f->down->nb[2] : 0;
         int64_t r = r0;
 #ifdef GGML_CPU_HAVE_MXFP4_X4
         if (x4fn) {
@@ -4531,6 +4790,14 @@ static void ggml_compute_forward_moe_up_gate_fused(
         GGML_UNUSED(x4_pf);
 #endif
         for (; r < r1; r++) {
+#if defined(__SSE__)
+            if (pd && r % ggml_moe_down_pf() == 0) {   // MOE_STREAM_DOWN_PREFETCH=N: the share of every Nth row (1 = all of it)
+                const size_t b1 = (size_t) (r + 1)*pd_sz/(size_t) nr0;
+                for (size_t b = ((size_t) r*pd_sz/(size_t) nr0) & ~(size_t) 63; b < b1; b += 64) {
+                    _mm_prefetch(pd + b, _MM_HINT_T1);
+                }
+            }
+#endif
             vec_dot((int) ne00, tg + (r - r0), 0, pg + r*nb01, 0, qb, 0, 1);
             vec_dot((int) ne00, tu + (r - r0), 0, pu + r*nb01, 0, qb, 0, 1);
         }
@@ -4548,6 +4815,12 @@ static void ggml_compute_forward_moe_up_gate_fused(
         }
     }
 
+    if (tt) {
+        ggml_barrier(params->threadpool);
+        if (ith == 0) {
+            atomic_fetch_add_explicit(&g_tt_us[1], ggml_time_us() - tt_t1, memory_order_relaxed);
+        }
+    }
     if (ggml_m11_flag()) {   // this thread's end of the fused op
         const int64_t te = ggml_time_us();
         ggml_m11_max(&g_m11_cur.f_end_max, te);
@@ -5007,6 +5280,49 @@ static inline void ggml_graph_compute_thread_sync(struct ggml_compute_state * st
     UNUSED(state);
 }
 
+
+// A worker with no graph to compute reads pieces of the posted set. It looks for new work every 4 KiB (about a
+// microsecond), without changing the thread's state: the poll loop's own check takes the work.
+static inline void ggml_warm_work(struct ggml_compute_state * state) {
+    const uint32_t g = atomic_load_explicit(&g_warm.gen, memory_order_acquire);
+    if ((g & 1) || g == t_warm_done) {
+        return;
+    }
+    struct ggml_threadpool * tp = state->threadpool;
+    for (;;) {
+        const int i = atomic_fetch_add_explicit(&g_warm.next, 1, memory_order_relaxed);
+        if (i < 0 || i >= atomic_load_explicit(&g_warm.n, memory_order_relaxed) || i >= GGML_WARM_MAX) {
+            if (atomic_load_explicit(&g_warm.gen, memory_order_acquire) == g) {
+                t_warm_done = g;
+            }
+            return;
+        }
+        const char *   p  = g_warm.p[i];
+        const uint32_t nb = g_warm.bytes[i];
+        if (atomic_load_explicit(&g_warm.gen, memory_order_acquire) != g) {
+            atomic_fetch_add_explicit(&g_warm_stat[4], 1, memory_order_relaxed);
+            return;
+        }
+        uint64_t sink = 0;
+        for (uint32_t o = 0; o < nb; o += 4096) {
+            const uint32_t e = o + 4096 < nb ? o + 4096 : nb;
+            for (uint32_t j = o; j + 8 <= e; j += 64) {
+                uint64_t v;
+                memcpy(&v, p + j, 8);
+                sink += v;
+            }
+            if (atomic_load_explicit(&tp->n_graph, memory_order_relaxed) != state->last_graph || tp->stop || tp->pause) {
+                atomic_fetch_add_explicit(&g_warm_sink, sink, memory_order_relaxed);
+                atomic_fetch_add_explicit(&g_warm_stat[3], e, memory_order_relaxed);
+                return;
+            }
+        }
+        atomic_fetch_add_explicit(&g_warm_sink, sink, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_warm_stat[2], 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_warm_stat[3], nb, memory_order_relaxed);
+    }
+}
+
 static inline bool ggml_graph_compute_poll_for_work(struct ggml_compute_state * state) {
     struct ggml_threadpool * threadpool = state->threadpool;
 
@@ -5015,7 +5331,10 @@ static inline bool ggml_graph_compute_poll_for_work(struct ggml_compute_state * 
     const uint64_t n_rounds = 1024UL * 128 * threadpool->poll;
 
     for (uint64_t i=0; !ggml_graph_compute_thread_ready(state) && i < n_rounds; i++) {
-        // No new work. Keep polling.
+        // No new work. Keep polling (and read ahead for the next expert step, if a set is posted).
+        if (atomic_load_explicit(&g_warm_on, memory_order_relaxed)) {
+            ggml_warm_work(state);
+        }
         ggml_thread_cpu_relax();
     }
 
@@ -5244,6 +5563,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         ho_t_enter = ggml_time_us();   // after the stamps' preparation, so the fork is the threads' start only
     }
 
+    atomic_fetch_add_explicit(&g_warm_busy, 1, memory_order_relaxed);   // the warm-up's reader threads stand back
+
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
         #pragma omp parallel num_threads(n_threads)
@@ -5280,6 +5601,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     // This is a work thread too
     ggml_graph_compute_thread(&threadpool->workers[0]);
 #endif
+
+    atomic_fetch_sub_explicit(&g_warm_busy, 1, memory_order_relaxed);
 
     if (g_ggml_cpu_handoff) {
         ggml_cpu_handoff_flush(threadpool, cgraph,

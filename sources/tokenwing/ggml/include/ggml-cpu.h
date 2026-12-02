@@ -277,7 +277,16 @@ extern "C" {
         ggml_backend_buffer_t (*repack_buffer_from_ptr)(void * ptr, size_t size);
         const struct ggml_type_traits_cpu * (*get_type_traits_cpu)(enum ggml_type type);
         bool    (*backend_is_cpu)(ggml_backend_t backend);
+        void    (*warm_post)(const void * const * p, const size_t * n, int count);
+        void    (*warm_stats)(int64_t * out, int n);
     };
+
+    // Cache warm-up: the engine posts memory ranges the next CPU expert step will probably read (in the order it will
+    // need them); the threadpool's idle workers read them (one word per cache line) until new work arrives or a new set
+    // is posted. One writer at a time. It changes no data and no result.
+    GGML_BACKEND_API void ggml_cpu_warm_post(const void * const * p, const size_t * n, int count);
+    // out[0..5]: sets posted, pieces posted, pieces read, bytes read, claims dropped (set replaced), pieces not reached
+    GGML_BACKEND_API void ggml_cpu_warm_stats(int64_t * out, int n);
 
     GGML_BACKEND_API void ggml_backend_cpu_set_threadpool   (ggml_backend_t backend_cpu, ggml_threadpool_t threadpool);
     GGML_BACKEND_API void ggml_backend_cpu_set_abort_callback(ggml_backend_t backend_cpu, ggml_abort_callback abort_callback, void * abort_callback_data);
