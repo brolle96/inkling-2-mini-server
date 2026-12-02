@@ -12777,6 +12777,32 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
+    // PERF_MATVEC=1: only the one-token matvecs with the dense shapes of DeepSeek V4.1 Flash (m rows, k columns). The layer
+    // matrices (8 to 28 MiB) fit an RX 6000's 128 MB cache when repeated; the output matrix (434 MiB) does not
+    if (getenv("PERF_MATVEC") != nullptr) {
+        if (atoi(getenv("PERF_MATVEC")) == 3) {   // far beyond the cache: what the card's memory delivers to a plain float matvec
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 25600, 1, 8192, {1, 1}, {1, 1}));   // 800 MiB
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 25600, 1, 8192, {1, 1}, {1, 1}));   // 400 MiB
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 51200, 1, 8192, {1, 1}, {1, 1}));  // 425 MiB
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 76800, 1, 8192, {1, 1}, {1, 1}));  // 412 MiB
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 129280, 1, 5120, {1, 1}, {1, 1})); // the output matrix
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 327680, 1, 1280, {1, 1}, {1, 1})); // short rows, 275 MiB
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 81920, 1, 4096, {1, 1}, {1, 1}));  // 220 MiB
+            return test_cases;
+        }
+        for (ggml_type ta : {GGML_TYPE_Q5_K, GGML_TYPE_Q8_0}) {
+            test_cases.emplace_back(new test_mul_mat(ta, GGML_TYPE_F32, 32768, 1, 1280, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(ta, GGML_TYPE_F32, 8192, 1, 4096, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(ta, GGML_TYPE_F32, 5120, 1, 8192, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(ta, GGML_TYPE_F32, 2304, 1, 5120, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(ta, GGML_TYPE_F32, 5120, 1, 2304, {1, 1}, {1, 1}));
+            if (atoi(getenv("PERF_MATVEC")) > 1) {
+                test_cases.emplace_back(new test_mul_mat(ta, GGML_TYPE_F32, 129280, 1, 5120, {1, 1}, {1, 1}));
+            }
+        }
+        return test_cases;
+    }
+
     // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
     // note: same bytes either way, so a backend that indexes them differently shows it here
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
