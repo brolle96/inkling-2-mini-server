@@ -2951,6 +2951,14 @@ struct llama_moe_stream {
         std::vector<float> P;       // [n_lead][n_rank][n_bin][n_band]
     } p1_ch;
     bool chance_on() const { return !p1_ch.P.empty(); }
+    // MOE_STREAM_GUESS_CHEAP=1 (our patch): the guess of a one-token graph is a copy of the layer's own picks - only while every
+    // streamed layer holds all its experts in RAM and keeps them (vx_keep_ram), so that no guess can start a read; not with the
+    // far guesses, the chance table or a two-layer lead (they read the guess's scores)
+    int guess_cheap_mode() const {   // 0 = off, 1 = the copy, 2 = no guess at all in a one-token graph
+        static const int env = getenv("MOE_STREAM_GUESS_CHEAP") ? atoi(getenv("MOE_STREAM_GUESS_CHEAP")) : 0;
+        return env > 0 && do_prefetch && vx_keep_ram && lookahead <= 1 && prefetch_lead < 2 && !chance_on() ? env : 0;
+    }
+    bool guess_cheap() const { return guess_cheap_mode() != 0; }
     float p1_chance(int32_t lead, int32_t rank, float p, int32_t target_il);   // mtx held
     std::vector<int32_t>        p1_sidx;                    // streamed-layer index by model layer, -1 = not streamed
     const float *               p1_pred_p = nullptr;        // step 1.4: the scores of the guess remap3 is handling

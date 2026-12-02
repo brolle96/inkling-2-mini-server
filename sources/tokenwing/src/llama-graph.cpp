@@ -3506,7 +3506,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 }
             };
 
-            if (mstream->prefetch_on() && msl->pred_il >= 0 && gate_inp_next) {
+            // MOE_STREAM_GUESS_CHEAP=2: a one-token graph builds no guess (as the last streamed layer, which has none)
+            const bool guess_none = mstream->guess_cheap_mode() >= 2 && n_tokens == 1 && !rec && !mstream->rec_on();
+            if (guess_none) {
+                static bool said_none = false;
+                if (!said_none) {
+                    said_none = true;
+                    LLAMA_LOG_INFO("%s: MOE_STREAM_GUESS_CHEAP=2: every streamed layer holds all its experts in RAM - one-token graphs build no guess\n", __func__);
+                }
+            }
+            if (mstream->prefetch_on() && msl->pred_il >= 0 && gate_inp_next && !guess_none) {
                 // name_tag "pred": these tensors carry the *predicted* ids of the next layer, and
                 // a trace tool that keys on the name must not record them as that layer's real ones
                 ggml_tensor * pred_logits = nullptr;   // the next layer selects on its logits, too
@@ -3517,7 +3526,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 // that ratio as 1.04 +- 0.04 on average, i.e. that part is worth almost nothing here).
                 ggml_tensor * pred_cur = pred_in ? pred_in : cur;
                 ggml_tensor * pred_probs = nullptr;
-                if (sep_on) {
+                // MOE_STREAM_GUESS_CHEAP=1 (llama_moe_stream::guess_cheap): every expert is in RAM, so the guess is a copy of this
+                // layer's own picks and the next router is not run for it
+                const bool guess_cheap = mstream->guess_cheap() && n_tokens == 1 && sep_on && !comb_on && !far_on && !rec &&
+                        selected_experts != nullptr && selected_experts->type == GGML_TYPE_I32 &&
+                        (uint32_t) ggml_nelements(selected_experts) == mstream->guess_width(n_tokens);
+                if (guess_cheap) {
+                    static bool said = false;
+                    if (!said) {
+                        said = true;
+                        LLAMA_LOG_INFO("%s: MOE_STREAM_GUESS_CHEAP: every streamed layer holds all its experts in RAM - the guess is a copy of the layer's own picks (no next-router work on the GPU)\n", __func__);
+                    }
+                }
+                if (sep_on && !guess_cheap) {
                     pred_probs = build_moe_probs(pred_cur, gate_inp_next, /* gate_inp_b = */ nullptr,
                             /* logits_in = */ nullptr, gating_op, msl->pred_il, &pred_logits,
                             /* name_tag = */ "pred");
@@ -3541,7 +3562,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 const uint32_t width = chance16 ? (uint32_t) llama_moe_stream::P1_N_CAND
                         : mstream->prefetch_lead >= 2 && mstream->prefetch_m2 > 0
                         ? mstream->prefetch_m2 : mstream->guess_width(n_tokens);
-                if (sep_on) {
+                if (sep_on && guess_cheap) {
+                    pred = ggml_cont(ctx0, selected_experts);
+                    sep_id[1] = pred;
+                } else if (sep_on) {
                     pred = ggml_cont(ctx0, build_moe_topk(sep_pr[1], sep_lg[1], exp_probs_b_next,
                                 n_expert, width, msl->pred_il, /* name_tag = */ "pred"));
                     sep_id[1] = pred;
