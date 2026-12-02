@@ -5136,8 +5136,84 @@ static void CUDART_CB ggml_cuda_trace_done(void * data) {
     delete r;
 }
 
+// GGML_TRACE_NODES=<prefix,prefix,...> (with GGML_TRACE) - time marks INSIDE a GPU piece. After a node whose name starts with
+// one of the prefixes (or whose op name is given as "op:NAME", e.g. op:FLASH_ATTN_EXT), a host function is enqueued in the
+// stream; it stamps the time the stream reached it, and the span from the previous stamp of this device (or the piece's issue)
+// to this one goes to the trace as "to <node name>" on lane 3. So the card's time between two marks is seen in normal
+// running, without a wait after every step as GGML_CUDA_PROFILE needs. A handful of marks per layer; each costs one host
+// callback. A measuring tool, off when unset.
+struct ggml_cuda_trace_nodes_cfg { bool on = false; std::vector<std::string> prefixes; std::vector<std::string> ops; };
+static const ggml_cuda_trace_nodes_cfg & ggml_cuda_trace_nodes() {
+    static const ggml_cuda_trace_nodes_cfg cfg = [] {
+        ggml_cuda_trace_nodes_cfg c;
+        const char * e = getenv("GGML_TRACE_NODES");
+        if (e == nullptr || *e == 0 || !ggml_trace_on()) { return c; }
+        std::string cur;
+        for (const char * q = e; ; ++q) {
+            if (*q == ',' || *q == 0) {
+                if (!cur.empty()) {
+                    if (cur.rfind("op:", 0) == 0) { c.ops.push_back(cur.substr(3)); } else { c.prefixes.push_back(cur); }
+                }
+                cur.clear();
+                if (*q == 0) { break; }
+            } else {
+                cur.push_back(*q);
+            }
+        }
+        c.on = !c.prefixes.empty() || !c.ops.empty();
+        return c;
+    }();
+    return cfg;
+}
+// persistent: the mark is recorded into a captured launch sequence (a CUDA / HIP graph) and runs at every replay, so its
+// record lives for the rest of the process; start: the first mark of a piece - it only sets the clock (no span)
+struct ggml_cuda_trace_node_rec { int64_t t_issue; int device; bool persistent; bool start; char name[72]; };
+static void CUDART_CB ggml_cuda_trace_node_done(void * data) {
+    ggml_cuda_trace_node_rec * r = (ggml_cuda_trace_node_rec *) data;
+    static int64_t last_mark[GGML_CUDA_MAX_DEVICES] = {};   // callbacks of one device run in stream order on one driver thread
+    const int64_t t_done = ggml_time_us();
+    if (!r->start) {
+        const int64_t t0 = std::max(r->t_issue, last_mark[r->device]);
+        ggml_trace_event(GGML_TRACE_LANE(3, r->device), r->name, t0, t_done, 0);
+    }
+    last_mark[r->device] = t_done;
+    if (!r->persistent) { delete r; }
+}
+static void ggml_cuda_trace_node_start(ggml_backend_cuda_context * cuda_ctx, bool persistent) {
+    ggml_cuda_trace_node_rec * r = new ggml_cuda_trace_node_rec;
+    r->t_issue = 0; r->device = cuda_ctx->device; r->persistent = persistent; r->start = true; r->name[0] = 0;
+    CUDA_CHECK(cudaLaunchHostFunc(cuda_ctx->stream(), ggml_cuda_trace_node_done, r));
+}
+static void ggml_cuda_trace_node_mark(ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * t, int64_t t_issue, bool persistent) {
+    const ggml_cuda_trace_nodes_cfg & c = ggml_cuda_trace_nodes();
+    bool hit = false;
+    for (const std::string & pre : c.prefixes) {
+        if (strncmp(t->name, pre.c_str(), pre.size()) == 0) { hit = true; break; }
+    }
+    if (!hit) {
+        const char * opn = ggml_op_name(t->op);
+        for (const std::string & o : c.ops) {
+            if (o == opn) { hit = true; break; }
+        }
+    }
+    if (!hit) { return; }
+    ggml_cuda_trace_node_rec * r = new ggml_cuda_trace_node_rec;
+    r->t_issue = t_issue;
+    r->device  = cuda_ctx->device;
+    r->persistent = persistent;
+    r->start   = false;
+    snprintf(r->name, sizeof(r->name), "to %s", t->name[0] ? t->name : ggml_op_name(t->op));
+    CUDA_CHECK(cudaLaunchHostFunc(cuda_ctx->stream(), ggml_cuda_trace_node_done, r));
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
+    // GGML_TRACE_NODES: the marks are issued with the nodes - directly, or into the launch sequence that is being captured
+    // (then they run at every replay; a replay without capture issues nothing here)
+    const bool    trace_nodes   = ggml_cuda_trace_nodes().on && (!use_cuda_graph || cuda_graph_update_required);
+    const bool    trace_persist = use_cuda_graph;
+    const int64_t trace_nodes_t = trace_nodes && !trace_persist ? ggml_time_us() : 0;
+    if (trace_nodes) { ggml_cuda_trace_node_start(cuda_ctx, trace_persist); }
 
     // The "guess done" / "router done" marks (none registered = a zero mask: one AND per node)
     const uint32_t moe_mark_bit   = ggml_cuda_moe_mark_bits();
@@ -5343,6 +5419,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (moe_mark_bit != 0) {   // after the whole fused group
                         ggml_cuda_moe_mark_after(cgraph, i, i + nodes_to_skip, cuda_ctx->stream(), moe_mark_capt, cuda_ctx->device);
                     }
+                    if (trace_nodes) { ggml_cuda_trace_node_mark(cuda_ctx, cgraph->nodes[i + nodes_to_skip], trace_nodes_t, trace_persist); }
                     i += nodes_to_skip;
                     continue;
                 }
@@ -5372,6 +5449,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (moe_mark_bit != 0 && (node->flags & moe_mark_bit) != 0) {
                     ggml_cuda_moe_mark_after(cgraph, i, i, cuda_ctx->stream(), moe_mark_capt, cuda_ctx->device);
                 }
+                if (trace_nodes) { ggml_cuda_trace_node_mark(cuda_ctx, node, trace_nodes_t, trace_persist); }
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
