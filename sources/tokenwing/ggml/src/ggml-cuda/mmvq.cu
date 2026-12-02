@@ -455,6 +455,15 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 #endif
 }
 
+// warps per row on RDNA2 for one-column matvecs of the simple types (1 = the table as it was)
+#ifndef GGML_HIP_RDNA2_NWARPS
+#define GGML_HIP_RDNA2_NWARPS 2
+#endif
+// the same for the K-quant types (DeepSeek V4.1's dense weights are Q5_K); 1 = one warp per row, as the table had it
+#ifndef GGML_HIP_RDNA2_NWARPS_K
+#define GGML_HIP_RDNA2_NWARPS_K 1
+#endif
+
 static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
     if (table_id == MMVQ_PARAMETERS_GENERIC) {
         switch (ncols_dst) {
@@ -543,6 +552,24 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
     if (table_id == MMVQ_PARAMETERS_RDNA2) {
         if (small_k && ncols_dst == 1) {
             return halve_iters ? 2 : 1;
+        }
+        // RDNA2 (RX 6000): the table had one warp per row for every type. One column and a type with a simple vec_dot:
+        // GGML_HIP_RDNA2_NWARPS warps per row, as the RDNA3 and RDNA4 tables do (more loads in flight per row).
+        if (ncols_dst == 1 && GGML_HIP_RDNA2_NWARPS > 1) {
+            switch (type) {
+                case GGML_TYPE_Q4_0:
+                case GGML_TYPE_Q4_1:
+                case GGML_TYPE_Q5_0:
+                case GGML_TYPE_Q5_1:
+                case GGML_TYPE_Q8_0:
+                    return GGML_HIP_RDNA2_NWARPS;
+                case GGML_TYPE_Q4_K:
+                case GGML_TYPE_Q5_K:
+                case GGML_TYPE_Q6_K:
+                    return GGML_HIP_RDNA2_NWARPS_K;
+                default:
+                    return 1;
+            }
         }
         return 1;
     }
