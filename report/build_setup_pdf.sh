@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds report/server-setup-and-switching.pdf: writes the HTML page, checks that no page overflows,
-# then prints it with Chrome (A4, 6 pages).
+# then prints it with Chrome (A4, 3 pages).
 set -e
 cd "$(dirname "$0")"
 python3 make_setup_report.py
