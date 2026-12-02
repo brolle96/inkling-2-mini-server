@@ -331,7 +331,8 @@ instead of uploading them (faster when host RAM reads beat PCIe uploads).
 ## 6. Performance Work Log
 
 > This section is the running record of tuning work on this box. Newest status first, then the details.
-> **Newest: §6.0e (2 Dec 2026): one router for every model, started at boot (service `ai-router`).**
+> **Newest: §6.0e (2 Dec 2026): one router for every model, started at boot (service `ai-router`). Built, tested and
+> then removed from the server again the same day at the owner's request: the owner installs it from this branch.**
 > All speeds are tokens per second: **read** = taking in the prompt, **write** = producing text.
 > Raw numbers and the test scripts live in the project folder on the Mac (`bench/results.md`, `bench/bench.py`,
 > `bench/bench_chat.py`, `bench/start-test.sh`).
@@ -861,6 +862,20 @@ the AMD card (0.49 GB free, a layer needs 0.58), CUDA graphs (0.1 ms), the 1660'
 works). Measuring tools and switches: `bench/inkling-token/README.md`.
 
 ### 6.0e One router for every model (2 Dec 2026)
+
+> **State: NOT installed.** On 2 Dec afternoon, at the owner's request, the server was put back exactly as it was that
+> morning: the service, `/ai/engines`, `/usr/local/bin/ai`, `/ai/llama.cpp-router` and its branch `router-engines` were
+> removed, and `run-server`, `models.ini` and `/ai/GUIDE.md` are this morning's files again (checked against `main`). The
+> old router runs again (plain build, old menu, Qwen-35b loaded), started detached with `setsid` so that it outlives
+> an SSH session (log `/tmp/run-server.log`; stop with `pkill -x llama-server`). The owner installs the new setup from
+> this branch. What it needs on the server, in this order: the router tree (a worktree on `test-loads5` plus
+> `patches/0012-server-router-engine-per-model.patch`, built like `build-cuda-vulkan-nomma`), `server/engines/*` into
+> `/ai/engines/`, `server/ai` into `/usr/local/bin/`, `server/models.ini`, `server/models-legacy.ini` and
+> `server/run-server` into `/ai/models/`, `server/ai-router.service` into `/etc/systemd/system/` (then `restorecon`,
+> `systemctl daemon-reload`, `systemctl enable --now ai-router`). The router program path in `run-server` must match
+> where the router is built (`/ai/llama.cpp-router/build-cuda-vulkan-nomma/bin/llama-server`).
+> Not restorable: the launcher logs and TokenWing's learned usage files (`*.usage.json`, `*.wm` next to Qwen3.8 and
+> both DeepSeek models) were updated by the test runs of that day, as by any use.
 
 **The owner's request:** the fastest version of each model as the default, switching models inside OpenCode without
 any extra work, and easy to add models and custom set-ups. **Before:** the daily router ran the stock build (Inkling at
