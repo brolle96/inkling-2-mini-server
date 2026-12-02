@@ -239,7 +239,7 @@ ai log              # journalctl -u ai-router (the router's and the model's outp
 | Router program | `/ai/llama.cpp-router/build-cuda-vulkan-nomma/bin/llama-server`: git worktree on branch `router-engines` (= `test-loads5` + patch 12), built by `/ai/llama.cpp-router/build_router.sh` |
 | Start script | `/ai/models/run-server`. By hand only after `ai off` (same port). A test router next to the daily one: `PORT=9941 PRESET=/path/menu.ini /ai/models/run-server` |
 | Menu | `/ai/models/models.ini`: one entry per model or set-up; the file's header explains the format |
-| Starters | `/ai/engines/llama-fast` (patched llama.cpp, Inkling's build), `llama-plain` (stock llama.cpp), `tokenwing` (TokenWing; its settings in `/ai/engines/flags/<set>.txt`), shared code in `common.sh` |
+| Starters | `/ai/engines/llama-fast` (patched llama.cpp, Inkling's build: Inkling, Qwen 3.6, Ornith), `llama-plain` (stock llama.cpp: for trying new models), `tokenwing` (TokenWing; its settings in `/ai/engines/flags/<set>.txt`), shared code in `common.sh` |
 | Old single-card modes | `./run-server cuda \| vulkan \| hip`: the stock router with the old menu `/ai/models/models-legacy.ini` (the stock router cannot read the new menu) |
 | Launchers | `inkling-196k`, `qwen-tokenwing`, `deepseek-tokenwing` still work for tests (`PORT=9942 HOST=127.0.0.1 ...`), but only while the router has no model loaded (`ai unload`) |
 
@@ -913,8 +913,8 @@ address; the address is kept out of this guide.)
 - OpenCode end to end (`opencode run -m llama/<name>`): Inkling answered in 21 s, then DeepSeek in 88 s (the switch
   plus reading OpenCode's ~10,000-token instructions).
 
-**Open decision for the owner: Qwen 3.6 and Ornith on the patched build.** They stay on `llama-plain` for now.
-On `llama-fast` (same settings) they read much faster and write a little faster: Qwen 3.6 597 → 850 / 41.7 → 43.1,
+**Qwen 3.6 and Ornith moved to the patched build on the owner's decision (2 Dec).** Measured first, with the same
+settings on `llama-plain` and on `llama-fast`, they read much faster and write a little faster on the patched build: Qwen 3.6 597 → 850 / 41.7 → 43.1,
 uncensored 718 → 1,079 / 46.9 → 47.9, Ornith 639 → 942 / 43.2 → 44.3. Greedy text: Qwen 3.6 the same on prompt
 sizes 40 and 120, parts at token 142 of prompt size 10 on a near-tie (0.53 / 0.47); uncensored the same; Ornith
 differs. Against a full-precision run (stock build with `GGML_VK_DISABLE_F16=1`), top-candidate probability
@@ -927,7 +927,10 @@ differences (`compare_probes.py`, 256 tokens):
 | 120 | all 256; median 0.00006, 95% 0.014, max 0.065 | all 256; median 0.00007, 95% 0.018, max **0.123** |
 
 Typical differences are the same, but the largest single shift is about twice as large on two of three prompts, so
-it is not shown to be as accurate. Moving them is one line per entry (`engine = /ai/engines/llama-fast`).
+it was not shown to be as accurate. The owner was shown these numbers and chose the patched build ("Move them").
+Through the service afterwards: Qwen-35b 854 / 43.3, uncensored 1,096 / 47.9, Ornith 937 / 44.4 tok/s, each with
+the same output as in the test above. The way back is one line per entry (`engine = /ai/engines/llama-plain`) and
+`ai reload`; the menu before the move is `/ai/models/models.ini.bak-2026-12-02-qwen-plain`.
 
 **Not done:** a real restart of the server (the address changed at the last one: reserve it in the home router
 first). The router has its own tree: when `/ai/llama.cpp-fusion` moves on, put patch 12 on the new branch and
