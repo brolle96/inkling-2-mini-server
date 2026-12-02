@@ -339,7 +339,11 @@ static const char * cu_get_error_str(CUresult err) {
 #define VOLTA_MMA_AVAILABLE
 #endif // !defined(GGML_USE_HIP) && __CUDA_ARCH__ == GGML_CUDA_CC_VOLTA
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_TURING
+// GGML_CUDA_NO_TURING_MMA (a build switch, -DCMAKE_CUDA_FLAGS=-DGGML_CUDA_NO_TURING_MMA): for Turing cards without tensor cores
+// (GTX 16xx, MX450/550). They run the MMA instructions in a slow fallback - a batched MUL_MAT_ID of 512 tokens took 145 ms on a GTX
+// 1660 SUPER - and the dp4a kernels are the right ones for them. ggml's own hint for these cards is to compile the Pascal code
+// (CMAKE_CUDA_ARCHITECTURES=61-virtual), which CUDA 13 can no longer do; this switch selects the same kernels and config at arch 75
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_TURING && !defined(GGML_CUDA_NO_TURING_MMA)
 #define TURING_MMA_AVAILABLE
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_TURING
 
@@ -416,7 +420,12 @@ static bool volta_mma_available(const int cc) {
 }
 
 static bool turing_mma_available(const int cc) {
+#ifdef GGML_CUDA_NO_TURING_MMA
+    GGML_UNUSED(cc);
+    return false;   // (the kernels were compiled without the MMA path)
+#else
     return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_TURING;
+#endif // GGML_CUDA_NO_TURING_MMA
 }
 
 static bool ampere_mma_available(const int cc) {
