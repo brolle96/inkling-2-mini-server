@@ -103,6 +103,12 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
 // the .sorted flag of the result indicates whether the returned candidates are sorted
 llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort);
 
+// Ours. Allows common_sampler_sample to sample straight from the logits when the chain only picks from the
+// probabilities of all tokens (same pick, same random numbers, no candidate list built). The caller promises to call
+// common_sampler_get_candidates, if at all, before the context is decoded again: the list is then built from the
+// logits the context still holds. Off by default.
+void common_sampler_set_direct(struct common_sampler * gsmpl, bool enable);
+
 // get the last accepted token
 llama_token common_sampler_last(const struct common_sampler * gsmpl);
 

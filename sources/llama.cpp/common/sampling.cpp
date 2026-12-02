@@ -11,6 +11,7 @@
 #include <cctype>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <unordered_map>
@@ -125,6 +126,18 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
+    // Sampling straight from the logits when the chain only picks from the probabilities of all tokens (no top-k,
+    // top-p, ... and temperature 1), see common_sampler_sample. The candidate list (cur, cur_p) is then built only
+    // when common_sampler_get_candidates asks for it, from the logits the context still holds: the owner has to ask
+    // before it decodes again, and says that it does so with common_sampler_set_direct.
+    bool direct_ok      = false;
+    bool direct_pending = false;   // the last sample was direct and cur/cur_p are not built
+    struct llama_context * direct_ctx = nullptr;
+    int     direct_idx      = 0;
+    int32_t direct_selected = -1;
+    double  direct_sum      = 0.0;
+    std::vector<float> direct_p;   // exp(logit - max) of every token
+
     void reset() {
         prev.clear();
 
@@ -132,6 +145,8 @@ struct common_sampler {
     }
 
     void set_logits(struct llama_context * ctx, int idx) {
+        direct_pending = false;
+
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -523,8 +538,38 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
     gsmpl->reset();
 }
 
+// the candidate list of a direct sample (see struct common_sampler): built from the logits the context still holds
+static void common_sampler_direct_materialize(struct common_sampler * gsmpl) {
+    if (!gsmpl->direct_pending) {
+        return;
+    }
+    gsmpl->direct_pending = false;
+
+    const float * logits = llama_get_logits_ith(gsmpl->direct_ctx, gsmpl->direct_idx);
+    GGML_ASSERT(logits != nullptr);
+
+    auto & cur = gsmpl->cur;
+    const size_t n = gsmpl->direct_p.size();
+    cur.resize(n);
+    for (size_t i = 0; i < n; i++) {
+        float p = gsmpl->direct_p[i];
+        p /= gsmpl->direct_sum;   // float / double, as the dist sampler's own loop
+        cur[i] = llama_token_data{ (llama_token) i, logits[i], p };
+    }
+    gsmpl->cur_p = { cur.data(), cur.size(), gsmpl->direct_selected, false };
+}
+
+void common_sampler_set_direct(struct common_sampler * gsmpl, bool enable) {
+    if (gsmpl) {
+        common_sampler_direct_materialize(gsmpl);
+        gsmpl->direct_ok = enable;
+    }
+}
+
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    return new common_sampler {
+    common_sampler_direct_materialize(gsmpl);
+
+    auto * result = new common_sampler {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
@@ -534,6 +579,9 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
     };
+    result->direct_ok  = gsmpl->direct_ok;
+
+    return result;
 }
 
 void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
@@ -555,6 +603,16 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
+
+    dst->direct_ok       = src->direct_ok;
+    dst->direct_pending  = src->direct_pending;
+    dst->direct_ctx      = src->direct_ctx;
+    dst->direct_idx      = src->direct_idx;
+    dst->direct_selected = src->direct_selected;
+    dst->direct_sum      = src->direct_sum;
+    if (src->direct_pending) {
+        dst->direct_p = src->direct_p;
+    }
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -624,6 +682,42 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
+    // The chain only picks from the probabilities of all tokens: let the dist sampler work on the logits themselves.
+    // The pick and the random numbers are those of the candidate-list way below (llama_sampler_dist_sample_logits);
+    // what is saved is building and re-reading the list of {id, logit, p} for every token of the vocabulary.
+    bool direct = false;
+    {
+        // LLAMA_SAMPLER_DIRECT: 0 = off, 1 = on (default), 2 = also when probabilities are asked for (a test of the
+        // list built afterwards; slower than the list way)
+        static const int direct_env = getenv("LLAMA_SAMPLER_DIRECT") ? atoi(getenv("LLAMA_SAMPLER_DIRECT")) : 1;
+        if (direct_env >= 1 && gsmpl->direct_ok && (gsmpl->params.n_probs <= 0 || direct_env >= 2) &&
+                !(grammar_first && grammar_should_apply(gsmpl)) &&
+                (!rbudget || common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING) &&
+                llama_get_sampled_token_ith (ctx, idx) == LLAMA_TOKEN_NULL &&
+                llama_get_sampled_probs_ith (ctx, idx) == nullptr &&
+                llama_get_sampled_logits_ith(ctx, idx) == nullptr) {
+            struct llama_sampler * dist = llama_sampler_chain_dist_only(chain);
+            const float * logits = dist ? llama_get_logits_ith(ctx, idx) : nullptr;
+            if (logits != nullptr) {
+                const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+                gsmpl->direct_p.resize(n_vocab);
+                double sum = 0.0;
+                const int32_t selected = llama_sampler_dist_sample_logits(dist, logits, n_vocab, gsmpl->direct_p.data(), &sum);
+                if (selected >= 0) {
+                    direct = true;
+                    id     = selected;   // the candidate list has token i at place i
+                    gsmpl->direct_pending  = true;
+                    gsmpl->direct_ctx      = ctx;
+                    gsmpl->direct_idx      = idx;
+                    gsmpl->direct_selected = selected;
+                    gsmpl->direct_sum      = sum;
+                    cur_p = { nullptr, 0, -1, false };
+                }
+            }
+        }
+    }
+
+    if (!direct) {
     gsmpl->set_logits(ctx, idx);
 
     // Check if a backend sampler has already sampled a token in which case we
@@ -658,6 +752,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     llama_sampler_apply(chain, &cur_p);
 
     id = cur_p.data[cur_p.selected].id;
+    } // !direct
 
     if (grammar_first || !grammar_should_apply(gsmpl)) {
         return id;
@@ -872,6 +967,8 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl) {
 
 llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort) {
     const auto tm = gsmpl->tm();
+
+    common_sampler_direct_materialize(gsmpl);
 
     auto * res = &gsmpl->cur_p;
 
