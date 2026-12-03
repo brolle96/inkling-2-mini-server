@@ -1024,15 +1024,12 @@ private repository `brolle96/inkling-2-mini-server`. It holds:
 - `GUIDE.md` — a mirror of this file. This file on the server stays the one that is edited;
   `scripts/pull-from-server.sh` copies it (and `models.ini`, `run-server`, `build-all.sh`) into the repository.
 - `bench/` — the test scripts and `results.md`.
-- `patches/` — the llama.cpp changes as patch files on top of one upstream commit (`patches/BASE`), in the order
-  given in `patches/README.md`: three upstream pieces (PR #29791, PR #33186, PR #33116) and our own patch.
-- `scripts/make-llama-tree.sh /ai/new-folder` — recreates the patched tree on this server from those patches.
-  Verified 2026-11-28: the rebuilt tree is identical to `/ai/llama.cpp-fusion` (same git tree hash).
-- `sources/` (since 2026-12-02) — the source code of both engines with the patches applied, so a clone is enough to
-  build them: `sources/llama.cpp` (upstream `8e23278c7`, then one commit per patch file; identical to
-  `/ai/llama.cpp-fusion`, tree `02205c4a…`) and `sources/tokenwing` (TokenWing `2397632` from
-  github.com/runmyai/tokenwing plus `patches/tokenwing`; identical to `/ai/tokenwing`, tree `a8c4f295…`). Both are
-  MIT-licensed (`LICENSE` in each folder).
+- `sources/` (since 2026-12-02) — the source code of both engines with all changes incorporated directly, so a clone
+  is enough to build them: `sources/llama.cpp` (upstream `8e23278c7`, then one commit per upstream/project change)
+  and `sources/tokenwing` (TokenWing `2397632` from github.com/runmyai/tokenwing, then one commit per change). See
+  `sources/README.md` for the summary of changes and switches; both are MIT-licensed (`LICENSE` in each folder).
+  *(The standalone `patches/` directory and `scripts/make-llama-tree.sh` were removed on 2026-12-03 once all changes
+  were verified in `sources/`.)*
 
 The API key file, model files and the server's address are deliberately not in the repository.
 

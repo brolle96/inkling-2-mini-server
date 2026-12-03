@@ -13,8 +13,8 @@
 # The first build takes a long time: CUDA and HIP code are compiled for both graphics cards. Output is shown and also
 # saved in build/configure.log and build/build.log.
 #
-# On this branch sources/llama.cpp contains router patch 12, so its llama-server is both the router and the engine
-# for Inkling, Qwen 3.6 and Ornith (patch 12 only adds router settings).
+# sources/llama.cpp includes per-model router engine switching, so its llama-server is both the router and the engine
+# for Inkling, Qwen 3.6 and Ornith.
 set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -74,7 +74,7 @@ need() {
 
 build() { # name source-folder target-or-empty options...
     local name=$1 src="$REPO/sources/$2" target=$3; shift 3
-    [ -d "$src" ] || { echo "no $src: is this the router-engine-switching branch, up to date (git pull)?" >&2; exit 1; }
+    [ -d "$src" ] || { echo "no $src: is the repository up to date (git pull)?" >&2; exit 1; }
     echo
     echo "=== $name: $src"
     local t0=$SECONDS
