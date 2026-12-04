@@ -1,8 +1,9 @@
-# Qwen4-35B-A3B (UD-Q4_K_XL / UD-Q6_K_XL) on TokenWing (ROCm0 + CUDA0 co-processor).
+# Qwen4-35B-A3B (UD-Q4_K_XL / UD-Q6_K_XL) on TokenWing (ROCm0 + CUDA0 co-processor) with MTP speculative decode.
 # All 40 layers' routed experts fit in VRAM + system RAM (zero SSD misses once warm).
 --device ROCm0,CUDA0 -ts 1,0 --load-mode dio -fit off -ngl 99
--c 196608 -ctk f16 -ctv f16 -np 1 -t 12 -b 2048 -ub 2048 --cache-ram 0 --ctx-checkpoints 4
+-c 196608 -ctk f16 -ctv f16 -np 1 -t 6 -b 2048 -ub 2048 --cache-ram 0 --ctx-checkpoints 4
 --jinja --reasoning-format deepseek --temp 1.0 --top-k 20 --top-p 0.95 --min-p 0
+--spec-type draft-mtp --spec-draft-n-max 2
 --moe-stream model --moe-stream-ram-free 5GiB
 --moe-stream-gpu-layers 0
 --moe-stream-overlap 1 --moe-stream-pred-shared 1 --moe-stream-chunk-prefetch 512
@@ -11,8 +12,8 @@
 --moe-stream-fused-route 1 --moe-stream-cpu-fuse 1 --moe-stream-gpu-share-q8 1
 --moe-stream-cpu-dispatch 1 --moe-stream-plan 1 --moe-stream-drop-stale 1 --moe-stream-needed-early 1
 --moe-stream-lookahead 1 --moe-stream-proj-ready 1 --moe-stream-wordstart 2
---moe-stream-protect-named 1 --moe-stream-guess-inflight 4 --moe-stream-vram-free 200MiB
---moe-stream-gpu-skip-zero 1 --moe-stream-vram-follow 1 --moe-stream-vram-parallel 1
+--moe-stream-protect-named 1 --moe-stream-guess-inflight 4 --moe-stream-vram-free 1750MiB
+--moe-stream-gpu-skip-zero 1 --moe-stream-vram-follow 1 --moe-stream-vram-follow-tick 4 --moe-stream-vram-follow-swaps 128 --moe-stream-vram-parallel 1
 --moe-stream-vram-copyback 1 --moe-stream-async-h2d 0 --moe-stream-layer-major 1
 --moe-stream-layer-major-batch 32768 --moe-stream-wave-plan 1
 --moe-stream-read-ahead 1 --moe-stream-idle-load 2 --moe-stream-window 0 --moe-stream-vram-end-fill 1
