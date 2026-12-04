@@ -18110,66 +18110,6 @@ static void ggml_vk_level_order(ggml_backend_vk_context * ctx, struct ggml_cgrap
         return level;
     };
 
-    // the level of every step: one more than the latest step it has to come after. A step comes after the writers of
-    // what it reads, and after the readers and writers of what it writes (in-place updates of states and of the
-    // context cache), all taken from the steps before it in the present order.
-    std::vector<std::vector<ggml_tensor *>> step_inputs(steps.size());
-    std::vector<range_t> reads, writes;
-    for (size_t u = 0; u < steps.size(); u++) {
-        step_t & st = steps[u];
-        reads.clear();
-        writes.clear();
-        for (int k = st.start; k < st.start + st.len; k++) {
-            ggml_tensor * node = graph->nodes[k];
-            for (int j = 0; j < GGML_MAX_SRC; j++) {
-                ggml_tensor * src = node->src[j];
-                if (!src) {
-                    continue;
-                }
-                const range_t r = range_of(src);
-                const auto it_src  = pos.find(src);
-                const auto it_base = pos.find(r.base);
-                if ((it_src  != pos.end() && step_of[it_src->second]  == (int) u) ||
-                    (it_base != pos.end() && step_of[it_base->second] == (int) u)) {
-                    continue;   // made inside this step
-                }
-                reads.push_back(r);
-                // memory that is given out with the graph has to stay until the level is through (see below)
-                if (src->data == nullptr && (src->view_src == nullptr || src->view_src->data == nullptr)) {
-                    step_inputs[u].push_back(src);
-                }
-            }
-            if (!is_empty(node)) {
-                writes.push_back(range_of(node));
-                // the tensors between the nodes of a fused step are never written, but the compute loop counts them
-                // as read: they must not be handed to another step of the level either
-                if (st.len > 1 && k + 1 < st.start + st.len && node->data == nullptr && node->view_src == nullptr) {
-                    step_inputs[u].push_back(node);
-                }
-            }
-        }
-        int level = 0;
-        for (const range_t & r : reads) {
-            const auto it = history.find(r.base);
-            if (it != history.end()) {
-                level = std::max(level, latest(it->second.writes, r) + 1);
-            }
-        }
-        for (const range_t & r : writes) {
-            const auto it = history.find(r.base);
-            if (it != history.end()) {
-                level = std::max(level, std::max(latest(it->second.reads, r), latest(it->second.writes, r)) + 1);
-            }
-        }
-        st.level = level;
-        for (const range_t & r : reads) {
-            history[r.base].reads.push_back({ r.off, r.size, level });
-        }
-        for (const range_t & r : writes) {
-            history[r.base].writes.push_back({ r.off, r.size, level });
-        }
-    }
-
     // nodes that compute nothing (views, reshapes) and are not inside a step follow the step that made what they show
     std::vector<std::vector<int>> attached(steps.size());
     std::vector<int> attached_to(n, -2);   // -1: nothing in the graph comes before it
@@ -18199,6 +18139,78 @@ static void ggml_vk_level_order(ggml_backend_vk_context * ctx, struct ggml_cgrap
             attached[to].push_back(i);
         } else {
             leading.push_back(i);
+        }
+    }
+
+    // the level of every step: one more than the latest step it has to come after. A step comes after the writers of
+    // what it reads, and after the readers and writers of what it writes (in-place updates of states and of the
+    // context cache), all taken from the steps before it in the present order.
+    std::vector<std::vector<ggml_tensor *>> step_inputs(steps.size());
+    std::vector<range_t> reads, writes;
+    for (size_t u = 0; u < steps.size(); u++) {
+        step_t & st = steps[u];
+        reads.clear();
+        writes.clear();
+        int min_level = 0;
+        auto const & dep_node = [&](const ggml_tensor * t) {
+            const auto it = t ? pos.find(t) : pos.end();
+            if (it != pos.end() && it->second < st.start) {
+                const int dep_step = step_of[it->second] >= 0 ? step_of[it->second] : attached_to[it->second];
+                if (dep_step >= 0 && dep_step < (int) u) {
+                    min_level = std::max(min_level, steps[dep_step].level);
+                }
+            }
+        };
+        for (int k = st.start; k < st.start + st.len; k++) {
+            ggml_tensor * node = graph->nodes[k];
+            dep_node(node->view_src);
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                ggml_tensor * src = node->src[j];
+                if (!src) {
+                    continue;
+                }
+                dep_node(src);
+                const range_t r = range_of(src);
+                const auto it_src  = pos.find(src);
+                const auto it_base = pos.find(r.base);
+                if ((it_src  != pos.end() && step_of[it_src->second]  == (int) u) ||
+                    (it_base != pos.end() && step_of[it_base->second] == (int) u)) {
+                    continue;   // made inside this step
+                }
+                reads.push_back(r);
+                // memory that is given out with the graph has to stay until the level is through (see below)
+                if (src->data == nullptr && (src->view_src == nullptr || src->view_src->data == nullptr)) {
+                    step_inputs[u].push_back(src);
+                }
+            }
+            if (!is_empty(node)) {
+                writes.push_back(range_of(node));
+                // the tensors between the nodes of a fused step are never written, but the compute loop counts them
+                // as read: they must not be handed to another step of the level either
+                if (st.len > 1 && k + 1 < st.start + st.len && node->data == nullptr && node->view_src == nullptr) {
+                    step_inputs[u].push_back(node);
+                }
+            }
+        }
+        int level = min_level;
+        for (const range_t & r : reads) {
+            const auto it = history.find(r.base);
+            if (it != history.end()) {
+                level = std::max(level, latest(it->second.writes, r) + 1);
+            }
+        }
+        for (const range_t & r : writes) {
+            const auto it = history.find(r.base);
+            if (it != history.end()) {
+                level = std::max(level, std::max(latest(it->second.reads, r), latest(it->second.writes, r)) + 1);
+            }
+        }
+        st.level = level;
+        for (const range_t & r : reads) {
+            history[r.base].reads.push_back({ r.off, r.size, level });
+        }
+        for (const range_t & r : writes) {
+            history[r.base].writes.push_back({ r.off, r.size, level });
         }
     }
 
