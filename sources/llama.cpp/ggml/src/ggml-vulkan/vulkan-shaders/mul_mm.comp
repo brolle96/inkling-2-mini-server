@@ -441,12 +441,6 @@ void main() {
         }
 #endif
 #else
-#ifdef MUL_MAT_ID
-        // Work only where this tile holds tokens of its expert. A tile's last columns are padding (an expert with 20 tokens fills
-        // 20 of BN columns), and this path computed them in full; the cooperative-matrix path above skips them per warp. Here
-        // also per sub-block of WSUBN columns: the test is the same for every thread of a warp, so whole waves fall idle
-        if (warp_c * WN < _ne1) {
-#endif
         [[unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {
             // Load from shared into cache
             [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
@@ -461,9 +455,6 @@ void main() {
             }
 
             [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
-#ifdef MUL_MAT_ID
-                if (warp_c * WN + wsic * WSUBN < _ne1) {
-#endif
                 [[unroll]] for (uint cc = 0; cc < TN; cc++) {
                 #if defined(DATA_A_F32) || defined(DATA_A_F16)
                     cache_b.xy = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i    ];
@@ -480,15 +471,9 @@ void main() {
                         }
                     }
                 }
-#ifdef MUL_MAT_ID
-                }
-#endif
             }
 
         }
-#ifdef MUL_MAT_ID
-        }
-#endif
 #endif
 
         barrier();

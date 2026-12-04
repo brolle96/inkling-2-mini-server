@@ -31,7 +31,6 @@
 #include <fstream>
 #include <random>
 #include <sstream>
-#include <cctype>
 #include <cstring>
 
 #ifndef _WIN32
@@ -330,46 +329,6 @@ static std::vector<std::string> get_environment() {
     return env;
 }
 
-// split a preset value into words on whitespace; single or double quotes keep spaces inside one word
-static std::vector<std::string> split_engine_words(const std::string & s, const std::string & what) {
-    std::vector<std::string> out;
-    std::string cur;
-    bool in_word = false;
-    char quote   = 0;
-    for (char c : s) {
-        if (quote) {
-            if (c == quote) {
-                quote = 0;
-            } else {
-                cur += c;
-            }
-            continue;
-        }
-        if (c == '"' || c == '\'') {
-            quote   = c;
-            in_word = true;
-            continue;
-        }
-        if (std::isspace((unsigned char) c)) {
-            if (in_word) {
-                out.push_back(cur);
-                cur.clear();
-                in_word = false;
-            }
-            continue;
-        }
-        cur += c;
-        in_word = true;
-    }
-    if (quote) {
-        LOG_WRN("%s: unclosed quote in '%s', taking the rest as one word\n", what.c_str(), s.c_str());
-    }
-    if (in_word) {
-        out.push_back(cur);
-    }
-    return out;
-}
-
 void server_model_meta::update_args(common_preset_context & ctx_preset, std::string bin_path) {
     // update params
     unset_reserved_args(preset, false);
@@ -379,41 +338,14 @@ void server_model_meta::update_args(common_preset_context & ctx_preset, std::str
     // the child output goes through the router to its terminal, so it follows the router colors
     preset.set_option(ctx_preset, "LLAMA_ARG_LOG_COLORS", common_log_get_colors(common_log_main()) ? "on" : "off");
     // TODO: maybe validate preset before rendering ?
-    // the preset may name another program to start this model (engine); it gets the same arguments
-    std::string engine;
-    const bool has_engine = preset.get_option(COMMON_ARG_PRESET_ENGINE, engine) && !engine.empty();
-
     // render args
-    args = preset.to_args(has_engine ? engine : bin_path);
+    args = preset.to_args(bin_path);
 
     // unified binary dispatches by subcommand, re-inject it right after the
     // binary path so the child starts as 'llama serve ...' not 'llama ...'
-    // (only when this binary starts the child: another engine has its own command line)
     const char * app_cmd = std::getenv("LLAMA_APP_CMD");
-    if (!has_engine && app_cmd != nullptr && app_cmd[0] != '\0' && !bin_path.empty()) {
+    if (app_cmd != nullptr && app_cmd[0] != '\0' && !bin_path.empty()) {
         args.insert(args.begin() + 1, app_cmd);
-    }
-
-    // engine-args: appended as they are, after everything else, so they win over earlier values
-    std::string engine_args;
-    if (preset.get_option(COMMON_ARG_PRESET_ENGINE_ARGS, engine_args)) {
-        for (auto & a : split_engine_words(engine_args, name + " engine-args")) {
-            args.push_back(a);
-        }
-    }
-
-    // engine-env: KEY=VALUE pairs for the child's environment
-    engine_env.clear();
-    std::string env_str;
-    if (preset.get_option(COMMON_ARG_PRESET_ENGINE_ENV, env_str)) {
-        for (auto & kv : split_engine_words(env_str, name + " engine-env")) {
-            const auto eq = kv.find('=');
-            if (eq == std::string::npos || eq == 0) {
-                LOG_WRN("%s engine-env: '%s' is not KEY=VALUE, ignored\n", name.c_str(), kv.c_str());
-                continue;
-            }
-            engine_env.push_back(kv);
-        }
     }
 }
 
@@ -1314,14 +1246,6 @@ void server_models::load(const std::string & name, const load_options & opts) {
         std::vector<std::string> child_args = inst.meta.args; // copy
         std::vector<std::string> child_env  = base_env; // copy
         child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(base_params.port));
-        for (const auto & kv : inst.meta.engine_env) {
-            const auto eq = kv.find('=');
-            set_child_env(child_env, kv.substr(0, eq), kv.substr(eq + 1));
-        }
-        if (!inst.meta.engine_env.empty()) {
-            SRV_INF("model name=%s: %zu extra environment variable(s) from engine-env\n",
-                    inst.meta.name.c_str(), inst.meta.engine_env.size());
-        }
 
         if (opts.role == SERVER_ROLE_DOWNLOAD) {
             inst.meta.status = SERVER_MODEL_STATUS_DOWNLOADING;

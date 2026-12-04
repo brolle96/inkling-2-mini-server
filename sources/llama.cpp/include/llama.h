@@ -1511,18 +1511,6 @@ extern "C" {
     /// seed == LLAMA_DEFAULT_SEED to use a random seed.
     LLAMA_API struct llama_sampler * llama_sampler_init_dist(uint32_t seed);
 
-    /// Ours: the dist sampler applied straight to an array of logits (token i has logits[i]), without a candidate list.
-    /// It picks the token and uses the random numbers that llama_sampler_apply picks and uses on the candidates
-    /// {i, logits[i]} of all n tokens. p_out (n floats) receives exp(logit - max) and *p_sum their sum; the
-    /// probability llama_sampler_apply would leave for token i is p_out[i] divided by *p_sum (a float divided by a double).
-    /// Returns the index of the picked token, or -1 when it does not apply (not a dist sampler, a processor without
-    /// AVX2/FMA, n < 1024, a NaN or an infinite maximum in the logits): then nothing was drawn and nothing changed.
-    LLAMA_API int32_t llama_sampler_dist_sample_logits(struct llama_sampler * smpl, const float * logits, size_t n, float * p_out, double * p_sum);
-
-    /// Ours: the dist sampler at the end of a chain whose other samplers are all switched off (no top-k, top-p, ...
-    /// and temperature 1), or NULL.
-    LLAMA_API struct llama_sampler * llama_sampler_chain_dist_only(struct llama_sampler * chain);
-
     /// @details Top-K sampling described in academic paper "The Curious Case of Neural Text Degeneration" https://arxiv.org/abs/1904.09751
     /// Setting k <= 0 makes this a noop
     LLAMA_API struct llama_sampler * llama_sampler_init_top_k      (int32_t k);

@@ -50,7 +50,11 @@ struct vk_op_mul_mat_scale_push_constants {
     uint32_t sne0; uint32_t sne1; uint32_t sne2; uint32_t sne3;
     uint32_t snb0; uint32_t snb1; uint32_t snb2; uint32_t snb3;
     uint32_t per_expert;
-    uint32_t ids_s0; uint32_t ids_s1;
+    uint32_t has_ids;
+    uint32_t ids_s0; uint32_t ids_s1; uint32_t ids_offset;
+    uint32_t ne_012mp; uint32_t ne_012L;
+    uint32_t ne_01mp;  uint32_t ne_01L;
+    uint32_t ne_0mp;   uint32_t ne_0L;
 };
 
 struct vk_mat_vec_push_constants {
@@ -128,7 +132,7 @@ struct vk_flash_attn_push_constants {
     uint32_t ne3;
 
     uint32_t neq2;
-    uint32_t neq3;
+    uint32_t n_kv_cache;
     uint32_t nek2;
     uint32_t nek3;
     uint32_t nev2;
@@ -550,6 +554,7 @@ struct vk_op_topk_moe_push_constants {
 struct vk_op_add_id_push_constants {
     uint32_t ne0;
     uint32_t ne1;
+    uint32_t ne2;
     uint32_t s01;
     uint32_t s02;
     uint32_t s11;
@@ -610,7 +615,14 @@ struct vk_op_soft_max_push_constants {
     uint32_t n_head_log2;
     uint32_t nrows_x;
     uint32_t has_sinks;
+    uint32_t ne0_1mp, ne0_1L;
+    uint32_t ne0_12mp, ne0_12L;
 };
+
+template <> inline void init_pushconst_fastdiv(vk_op_soft_max_push_constants &p) {
+    init_fastdiv_values(p.ne01*p.ne02, p.ne0_12mp, p.ne0_12L);
+    init_fastdiv_values(p.ne01,        p.ne0_1mp,  p.ne0_1L);
+}
 
 struct vk_op_argsort_push_constants {
     uint32_t ncols;
@@ -813,6 +825,7 @@ struct vk_op_ssm_scan_push_constants {
     uint32_t nb02, nb03, nb12, nb13;
     uint32_t nb21, nb22, nb31;
     uint32_t nb42, nb43, nb52, nb53;
+    uint32_t off0, off1, off2, off3, off4, off5, off6; // bytes from each source's binding to its data
     uint32_t s_off;
     uint32_t n_head, d_head, n_group, n_tok;
     uint32_t n_seq, K;
@@ -1263,55 +1276,3 @@ static vk_op_binary_push_constants ggml_vk_rms_norm_push_constants(
         eps, 0.0f, (int32_t)num_partials,
     };
 }
-
-struct vk_op_inkling2_situ_push_constants {
-    uint32_t ne0, ne1, ne2, nrows;
-    uint32_t g_off, u_off, d_off;
-    uint32_t g_s1, g_s2, g_s3;
-    uint32_t u_s1, u_s2, u_s3;
-    float s0, b0, s1, b1, s2, b2, s3, b3;
-};
-static_assert(sizeof(vk_op_inkling2_situ_push_constants) <= 128, "situ push constants > 128");
-
-struct vk_op_inkling2_l2_clip_push_constants {
-    uint32_t ncols, nrows, nchannels, nsamples;
-    uint32_t x_off, w_off, f_off, d_off;
-    uint32_t s1, s2, s3;
-    uint32_t ws1, ws2, ws3;
-    uint32_t fs2, fs3;
-    uint32_t flags;
-    float eps, scale, bias;
-};
-static_assert(sizeof(vk_op_inkling2_l2_clip_push_constants) <= 128, "l2_clip push constants > 128");
-
-struct vk_op_inkling2_short_conv_push_constants {
-    uint32_t past_off, cur_off, w_off, dyn_off, res_off, dst_off, state_off;
-    uint32_t past_s1, past_s2, dyn_s1;
-    uint32_t state_slot_s, state_ch_s, state_seq_s;
-    uint32_t C, K, Ts, S, kw, run, n_heads, flags;
-    float scale, bias;
-};
-static_assert(sizeof(vk_op_inkling2_short_conv_push_constants) <= 128, "short_conv push constants > 128");
-
-struct vk_op_inkling2_depth_mix_push_constants {
-    uint32_t stack_off, cur_off, query_off, dst_off;
-    uint32_t n, B, Q, T;
-    uint32_t stack_s1, stack_s2, cur_s1, query_s1;
-    uint32_t norm_cur;
-    float eps, scale;
-};
-static_assert(sizeof(vk_op_inkling2_depth_mix_push_constants) <= 128, "depth_mix push constants > 128");
-
-struct vk_op_inkling2_loop_ctrl_down_push_constants {
-    uint32_t cur_off, msg_off, w_off, gate_off;
-    uint32_t n, cur_s1, msg_s1, w_s1, gate_s1;
-    float eps;
-};
-static_assert(sizeof(vk_op_inkling2_loop_ctrl_down_push_constants) <= 128, "loop_ctrl_down push constants > 128");
-
-struct vk_op_inkling2_loop_ctrl_up_push_constants {
-    uint32_t cur_off, msg_off, gate_off, wg_off, wf_off, dst_off;
-    uint32_t n, rank, cur_s1, msg_s1, gate_s1, wg_s1, wf_s1, dst_s1;
-};
-static_assert(sizeof(vk_op_inkling2_loop_ctrl_up_push_constants) <= 128, "loop_ctrl_up push constants > 128");
-
