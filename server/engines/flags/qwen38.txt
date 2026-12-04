@@ -5,7 +5,7 @@
 # Why each setting: see the comments at the top of server/qwen-tokenwing.sh in the project repository.
 
 --device ROCm0,CUDA0 -ts 1,0 --load-mode dio -fit off -ngl 99
--c 196608 -ctk q8_0 -ctv q8_0 -np 1 -t 12 -b 2048 -ub 2048 --cache-ram 0 --ctx-checkpoints 2
+-c 262144 -ctk q8_0 -ctv q8_0 -np 1 -t 12 -b 2048 -ub 2048 --cache-ram 0 --ctx-checkpoints 4
 --jinja --reasoning-format deepseek --temp 1.0 --top-k 20 --top-p 0.95 --min-p 0
 --moe-stream model --moe-stream-ram-free 5GiB
 --moe-stream-gpu-layers-device CUDA0=5,6
