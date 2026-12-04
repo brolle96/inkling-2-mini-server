@@ -4883,6 +4883,27 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
         [](common_params &, const std::string &) { /* unused */ }
     ).set_env(COMMON_ARG_PRESET_DEDUP_CACHE_MODELS).set_preset_only());
 
+    args.push_back(common_arg(
+        {"engine"}, "PATH",
+        "in server router mode, the program that starts this model instead of the router's own binary\n"
+        "(it gets the same arguments and must speak the router-child protocol, like any llama-server)",
+        [](common_params &, const std::string &) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_ENGINE).set_preset_only());
+
+    args.push_back(common_arg(
+        {"engine-env"}, "KEY=VALUE ...",
+        "in server router mode, extra environment variables for this model's process, separated by spaces\n"
+        "(quotes keep spaces inside a value)",
+        [](common_params &, const std::string &) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_ENGINE_ENV).set_preset_only());
+
+    args.push_back(common_arg(
+        {"engine-args"}, "ARGS",
+        "in server router mode, extra arguments appended to this model's command line as they are,\n"
+        "without being checked against the router's own options (for engine-only switches)",
+        [](common_params &, const std::string &) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_ENGINE_ARGS).set_preset_only());
+
     // args.push_back(common_arg(
     //     {"pin"},
     //     "in server router mode, do not unload this model if models_max is exceeded",
