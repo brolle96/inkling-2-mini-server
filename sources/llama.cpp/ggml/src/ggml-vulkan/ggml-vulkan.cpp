@@ -4,6 +4,9 @@
 #define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
 
+// ours: step order by dependency levels, see ggml_vk_level_order
+static uint64_t ggml_vk_level_order_signature(const ggml_cgraph * graph, int * n_real, const ggml_tensor ** first);
+
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
     vk::PhysicalDeviceProperties props = device.getProperties();
 
@@ -17409,6 +17412,33 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         submit_count++;
     };
 
+    // ours: the steps of this graph are recorded for ggml_vk_level_order when it asked for them
+    std::vector<int32_t> level_real_idx;   // node -> its number among the nodes that have an operation
+    std::vector<int32_t> level_record;
+    uint64_t level_record_sig = 0;
+    if (!ctx->level_pending.empty()) {
+        const ggml_tensor * first = nullptr;
+        for (int k = 0; k < cgraph->n_nodes && !first; k++) {
+            first = cgraph->nodes[k]->op != GGML_OP_NONE ? cgraph->nodes[k] : nullptr;
+        }
+        const auto pending = ctx->level_pending.find(first);
+        int n_real = 0;
+        if (pending != ctx->level_pending.end()) {
+            level_record_sig = pending->second;
+            ctx->level_pending.erase(pending);
+        }
+        if (level_record_sig != 0 && ggml_vk_level_order_signature(cgraph, &n_real, nullptr) == level_record_sig) {
+            level_real_idx.resize(cgraph->n_nodes + 1);
+            int r = 0;
+            for (int k = 0; k < cgraph->n_nodes; k++) {
+                level_real_idx[k] = r;
+                r += cgraph->nodes[k]->op != GGML_OP_NONE;
+            }
+            level_real_idx[cgraph->n_nodes] = r;
+            level_record.assign(n_real, 0);
+        }
+    }
+
     for (int i = 0; i < cgraph->n_nodes; i++) {
         if (first_node_in_batch) {
             submit_node_idx = i;
@@ -17715,6 +17745,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             }
         }
 
+        if (enqueued && !level_record.empty() && cgraph->nodes[i]->op != GGML_OP_NONE) {
+            const int last = std::min(i + (int) ctx->num_additional_fused_ops + 1, cgraph->n_nodes);
+            level_record[level_real_idx[i]] = level_real_idx[last] - level_real_idx[i];
+        }
+
         if (enqueued) {
             if (fusion_string && ctx->device->fusion_stats_enabled.load(std::memory_order_relaxed)) {
                 std::string label = fusion_string;
@@ -17745,6 +17780,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     }
 
     ctx->last_total_flops = total_flops;
+
+    if (!level_record.empty()) {
+        ctx->level_units[level_record_sig] = std::move(level_record);
+    }
 
     if (vk_perf_logger_enabled) {
         // End the command buffer and submit/wait
@@ -17934,6 +17973,310 @@ static int ggml_vk_inkling2_match_len_opt(const ggml_cgraph * cgraph, int i) {
     default:
         return 0;
     }
+}
+
+// ---- ours: step order by dependency levels ----
+//
+// Steps that do not depend on each other need no barrier between them, and a barrier costs about 1.5 us on RDNA2
+// (the card finishes everything before it starts the next step). The reordering below this function looks 20 nodes
+// ahead; a written token of Inkling 2 Mini then has 1,486 barriers for 2,010 steps, while its longest dependency
+// chain is 978 steps long. Here the steps of a small graph are put in order of their dependency level: level 0 has
+// the steps that only read weights and inputs, level n the steps whose latest input comes from level n-1. Barriers
+// are then only needed between levels. The results are the same: every step computes what it computed before, from
+// the same inputs; only steps that do not touch each other's memory change places.
+//
+// Which nodes form one step (a fused pattern, or one node) is not worked out again here: the graph is computed once
+// in the order of the reordering below, the steps it really ran are recorded (ggml_vk_graph_compute), and the next
+// graph with the same sequence of operations is ordered with them. A token's graph is built again at least every
+// few hundred tokens, so only the first of them runs in the old order.
+//
+// Only for small graphs (a few tokens): the inputs of a level are kept allocated until its last node, so that no
+// step of the level writes into memory another step of the level still reads, and that costs memory in large ones.
+// GGML_VK_LEVEL_ORDER=0 switches it off.
+
+static bool ggml_vk_level_order_small(const ggml_cgraph * graph) {
+    if (graph->n_nodes < 32) {
+        return false;
+    }
+    for (int i = 0; i < graph->n_nodes; i++) {
+        const ggml_tensor * t = graph->nodes[i];
+        // tensors that get memory of their own; views (of the context cache, for one) do not count
+        if (t->op != GGML_OP_NONE && t->view_src == nullptr && ggml_nbytes(t) > 8u*1024*1024) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// the sequence of operations and types of a graph; nodes without an operation (allocation helpers) are skipped
+static uint64_t ggml_vk_level_order_signature(const ggml_cgraph * graph, int * n_real, const ggml_tensor ** first) {
+    uint64_t h = 1469598103934665603ull;
+    int n = 0;
+    for (int i = 0; i < graph->n_nodes; i++) {
+        const ggml_tensor * t = graph->nodes[i];
+        if (t->op == GGML_OP_NONE) {
+            continue;
+        }
+        if (n == 0 && first) {
+            *first = t;
+        }
+        h = (h ^ (uint64_t) t->op)*1099511628211ull;
+        h = (h ^ (uint64_t) t->type)*1099511628211ull;
+        n++;
+    }
+    if (n_real) {
+        *n_real = n;
+    }
+    return (h ^ (uint64_t) n)*1099511628211ull;
+}
+
+static void ggml_vk_level_order(ggml_backend_vk_context * ctx, struct ggml_cgraph * graph, struct ggml_backend_graph_optimize_params * params) {
+    static const bool enabled = !(getenv("GGML_VK_LEVEL_ORDER") && atoi(getenv("GGML_VK_LEVEL_ORDER")) == 0);
+
+    if (!enabled || !params || !params->add_alloc_dep || !ggml_vk_level_order_small(graph)) {
+        return;
+    }
+
+    const int n = graph->n_nodes;
+    int n_real = 0;
+    const ggml_tensor * first = nullptr;
+    const uint64_t sig = ggml_vk_level_order_signature(graph, &n_real, &first);
+
+    const auto rec = ctx->level_units.find(sig);
+    if (rec == ctx->level_units.end() || (int) rec->second.size() != n_real || n_real != n) {
+        // not seen yet: this graph runs as it is, and ggml_vk_graph_compute records its steps
+        if (ctx->level_units.size() > 256) {
+            ctx->level_units.clear();
+        }
+        if (ctx->level_pending.size() > 64) {
+            ctx->level_pending.clear();
+        }
+        ctx->level_pending[first] = sig;
+        return;
+    }
+    const std::vector<int32_t> & step_len = rec->second;
+
+    auto const & is_empty = [](const ggml_tensor * node) -> bool {
+        return node->op == GGML_OP_NONE || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE;
+    };
+
+    std::unordered_map<const ggml_tensor *, int> pos;
+    pos.reserve(n*2);
+    for (int i = 0; i < n; i++) {
+        pos[graph->nodes[i]] = i;
+    }
+
+    // the steps: what the recorded run executed as one step, and every other node that computes something on its own
+    struct step_t { int start, len, level; };
+    std::vector<step_t> steps;
+    std::vector<int> step_of(n, -1);
+    for (int i = 0; i < n; ) {
+        int len = step_len[i];
+        if (len <= 0) {
+            if (is_empty(graph->nodes[i])) {
+                i++;
+                continue;
+            }
+            len = 1;
+        }
+        len = std::min(len, n - i);
+        for (int k = i; k < i + len; k++) {
+            step_of[k] = (int) steps.size();
+        }
+        steps.push_back({ i, len, 0 });
+        i += len;
+    }
+
+    // the memory a tensor stands for: the tensor that owns it and a byte range in it
+    struct range_t { const ggml_tensor * base; size_t off, size; };
+    auto const & range_of = [](const ggml_tensor * t) -> range_t {
+        // a tensor without elements (no output rows asked for) still orders its reader after its writer
+        return { t->view_src ? t->view_src : t, t->view_src ? t->view_offs : 0, std::max<size_t>(ggml_nbytes(t), 1) };
+    };
+
+    // per memory owner: the levels of the steps that read and wrote parts of it so far
+    struct access_t { size_t off, size; int level; };
+    struct history_t { std::vector<access_t> reads, writes; };
+    std::unordered_map<const ggml_tensor *, history_t> history;
+    history.reserve(n);
+
+    auto const & latest = [](const std::vector<access_t> & list, const range_t & r) -> int {
+        int level = -1;
+        for (const access_t & a : list) {
+            if (a.level > level && a.off < r.off + r.size && r.off < a.off + a.size) {
+                level = a.level;
+            }
+        }
+        return level;
+    };
+
+    // the level of every step: one more than the latest step it has to come after. A step comes after the writers of
+    // what it reads, and after the readers and writers of what it writes (in-place updates of states and of the
+    // context cache), all taken from the steps before it in the present order.
+    std::vector<std::vector<ggml_tensor *>> step_inputs(steps.size());
+    std::vector<range_t> reads, writes;
+    for (size_t u = 0; u < steps.size(); u++) {
+        step_t & st = steps[u];
+        reads.clear();
+        writes.clear();
+        for (int k = st.start; k < st.start + st.len; k++) {
+            ggml_tensor * node = graph->nodes[k];
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                ggml_tensor * src = node->src[j];
+                if (!src) {
+                    continue;
+                }
+                const range_t r = range_of(src);
+                const auto it_src  = pos.find(src);
+                const auto it_base = pos.find(r.base);
+                if ((it_src  != pos.end() && step_of[it_src->second]  == (int) u) ||
+                    (it_base != pos.end() && step_of[it_base->second] == (int) u)) {
+                    continue;   // made inside this step
+                }
+                reads.push_back(r);
+                // memory that is given out with the graph has to stay until the level is through (see below)
+                if (src->data == nullptr && (src->view_src == nullptr || src->view_src->data == nullptr)) {
+                    step_inputs[u].push_back(src);
+                }
+            }
+            if (!is_empty(node)) {
+                writes.push_back(range_of(node));
+                // the tensors between the nodes of a fused step are never written, but the compute loop counts them
+                // as read: they must not be handed to another step of the level either
+                if (st.len > 1 && k + 1 < st.start + st.len && node->data == nullptr && node->view_src == nullptr) {
+                    step_inputs[u].push_back(node);
+                }
+            }
+        }
+        int level = 0;
+        for (const range_t & r : reads) {
+            const auto it = history.find(r.base);
+            if (it != history.end()) {
+                level = std::max(level, latest(it->second.writes, r) + 1);
+            }
+        }
+        for (const range_t & r : writes) {
+            const auto it = history.find(r.base);
+            if (it != history.end()) {
+                level = std::max(level, std::max(latest(it->second.reads, r), latest(it->second.writes, r)) + 1);
+            }
+        }
+        st.level = level;
+        for (const range_t & r : reads) {
+            history[r.base].reads.push_back({ r.off, r.size, level });
+        }
+        for (const range_t & r : writes) {
+            history[r.base].writes.push_back({ r.off, r.size, level });
+        }
+    }
+
+    // nodes that compute nothing (views, reshapes) and are not inside a step follow the step that made what they show
+    std::vector<std::vector<int>> attached(steps.size());
+    std::vector<int> attached_to(n, -2);   // -1: nothing in the graph comes before it
+    std::vector<int> leading;
+    for (int i = 0; i < n; i++) {
+        if (step_of[i] >= 0) {
+            continue;
+        }
+        const ggml_tensor * node = graph->nodes[i];
+        int after = -1;   // the latest position this node depends on
+        auto const & dep = [&](const ggml_tensor * t) {
+            const auto it = t ? pos.find(t) : pos.end();
+            if (it != pos.end()) {
+                after = std::max(after, it->second);
+            }
+        };
+        dep(node->view_src);
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            dep(node->src[j]);
+        }
+        int to = -1;
+        if (after >= 0) {
+            to = step_of[after] >= 0 ? step_of[after] : attached_to[after];
+        }
+        attached_to[i] = to;
+        if (to >= 0) {
+            attached[to].push_back(i);
+        } else {
+            leading.push_back(i);
+        }
+    }
+
+    // the new order: level after level, inside a level as before
+    std::vector<int> by_level(steps.size());
+    for (size_t u = 0; u < steps.size(); u++) {
+        by_level[u] = (int) u;
+    }
+    std::stable_sort(by_level.begin(), by_level.end(), [&](int a, int b) { return steps[a].level < steps[b].level; });
+
+    std::vector<ggml_tensor *> order;
+    order.reserve(n);
+    for (int i : leading) {
+        order.push_back(graph->nodes[i]);
+    }
+    struct level_end_t { size_t first_step, last_step; ggml_tensor * last_node; };
+    std::vector<level_end_t> levels;
+    for (size_t b = 0; b < by_level.size(); b++) {
+        const step_t & st = steps[by_level[b]];
+        if (levels.empty() || steps[by_level[levels.back().first_step]].level != st.level) {
+            levels.push_back({ b, b, nullptr });
+        }
+        for (int k = st.start; k < st.start + st.len; k++) {
+            order.push_back(graph->nodes[k]);
+        }
+        for (int i : attached[by_level[b]]) {
+            order.push_back(graph->nodes[i]);
+        }
+        levels.back().last_step = b;
+        levels.back().last_node = order.back();
+    }
+
+    // check: every node once, and no node before one of its inputs; else leave the graph as it was
+    bool valid = (int) order.size() == n;
+    if (valid) {
+        std::unordered_map<const ggml_tensor *, int> new_pos;
+        new_pos.reserve(n*2);
+        for (int i = 0; i < n; i++) {
+            new_pos[order[i]] = i;
+        }
+        valid = (int) new_pos.size() == n;
+        for (int i = 0; i < n && valid; i++) {
+            const ggml_tensor * node = order[i];
+            for (int j = 0; j <= GGML_MAX_SRC && valid; j++) {
+                const ggml_tensor * in = j < GGML_MAX_SRC ? node->src[j] : node->view_src;
+                const auto it = in && in != node ? new_pos.find(in) : new_pos.end();   // a copy into a tensor names itself as an input
+                valid = it == new_pos.end() || it->second < i;
+                if (!valid) {
+                    const int pn = pos[node], pi = pos[in];
+                    GGML_LOG_WARN("%s: %s (%s, node %d, step %d, level %d) would come before its input %s (%s, node %d, step %d, level %d)\n", __func__,
+                        ggml_op_name(node->op), node->name, pn, step_of[pn], step_of[pn] >= 0 ? steps[step_of[pn]].level : -1,
+                        ggml_op_name(in->op), in->name, pi, step_of[pi], step_of[pi] >= 0 ? steps[step_of[pi]].level : -1);
+                }
+            }
+        }
+    }
+    if (!valid) {
+        GGML_LOG_WARN("%s: no valid level order for a graph with %d nodes, it keeps its order\n", __func__, n);
+        return;
+    }
+
+    for (int i = 0; i < n; i++) {
+        graph->nodes[i] = order[i];
+    }
+
+    // The allocator gives the memory of a tensor to later nodes once its last reader has been passed in the node
+    // list, or lets a node write over its own input. Inside a level that would put a write next to a read of the same
+    // memory without a barrier, which the compute loop answers with a barrier. So the inputs of a level, and the
+    // tensors inside its fused steps, stay allocated until the last node of the level.
+    for (const level_end_t & lv : levels) {
+        for (size_t b = lv.first_step; b <= lv.last_step; b++) {
+            for (ggml_tensor * t : step_inputs[by_level[b]]) {
+                params->add_alloc_dep(params->user_data, t, lv.last_node);
+            }
+        }
+    }
+
+    VK_LOG_DEBUG("ggml_vk_level_order: " << n << " nodes, " << steps.size() << " steps in " << levels.size() << " levels");
 }
 
 void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, struct ggml_backend_graph_optimize_params * params)
@@ -18377,6 +18720,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     for (int i = 0; i < graph->n_nodes; ++i) {
         graph->nodes[i] = new_order[i];
     }
+
+    // ours: small graphs are then put in order of their dependency levels
+    ggml_vk_level_order(ctx, graph, params);
 }
 
 static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_event_t event) {

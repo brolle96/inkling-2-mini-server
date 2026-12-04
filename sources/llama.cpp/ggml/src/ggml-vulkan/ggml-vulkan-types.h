@@ -1378,6 +1378,12 @@ struct ggml_backend_vk_context {
     // True when the K dimension in prealloc_y is padded.
     bool prealloc_y_last_k_padded {};
 
+    // ours: step order by dependency levels (ggml_vk_level_order)
+    // graph signature -> for every node (GGML_OP_NONE nodes not counted) the number of nodes of the step that starts there, 0: none
+    std::unordered_map<uint64_t, std::vector<int32_t>> level_units;
+    // graphs whose steps are recorded when they are computed: first node -> signature
+    std::unordered_map<const ggml_tensor *, uint64_t> level_pending;
+
     // Track which nodes have been used since the last sync, and whether they were written to
     std::vector<const ggml_tensor *> unsynced_nodes_written;
     std::vector<const ggml_tensor *> unsynced_nodes_read;
