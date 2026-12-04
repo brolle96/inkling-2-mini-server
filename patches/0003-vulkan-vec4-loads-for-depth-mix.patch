@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-index 0a47345fc..62d6df881 100644
+index 40c9af445..ad056db53 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-@@ -1017,6 +1017,7 @@ struct vk_device_struct {
+@@ -1037,6 +1037,7 @@ struct vk_device_struct {
      vk_pipeline pipeline_inkling2_l2_clip_f32;
      vk_pipeline pipeline_inkling2_short_conv_f32;
      vk_pipeline pipeline_inkling2_depth_mix_f32;
@@ -11,10 +11,10 @@ index 0a47345fc..62d6df881 100644
      vk_pipeline pipeline_inkling2_loop_ctrl_up_f32;
      vk_pipeline pipeline_pool1d_f32;
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 5819d046c..54dcb6d7f 100644
+index 3ed78ddf6..d37969a79 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -4190,6 +4190,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -4358,6 +4358,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
      ggml_vk_create_pipeline(device, device->pipeline_inkling2_l2_clip_f32,        "inkling2_l2_clip_f32",        inkling2_l2_clip_f32_len,        inkling2_l2_clip_f32_data,        "main", 4, sizeof(vk_op_inkling2_l2_clip_push_constants),        {1,   1, 1}, {}, 1);
      ggml_vk_create_pipeline(device, device->pipeline_inkling2_short_conv_f32,     "inkling2_short_conv_f32",     inkling2_short_conv_f32_len,     inkling2_short_conv_f32_data,     "main", 7, sizeof(vk_op_inkling2_short_conv_push_constants),     {128, 1, 1}, {}, 1);
      ggml_vk_create_pipeline(device, device->pipeline_inkling2_depth_mix_f32,      "inkling2_depth_mix_f32",      inkling2_depth_mix_f32_len,      inkling2_depth_mix_f32_data,      "main", 4, sizeof(vk_op_inkling2_depth_mix_push_constants),      {1,   1, 1}, {}, 1);
@@ -22,7 +22,7 @@ index 5819d046c..54dcb6d7f 100644
      ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_down_f32, "inkling2_loop_ctrl_down_f32", inkling2_loop_ctrl_down_f32_len, inkling2_loop_ctrl_down_f32_data, "main", 4, sizeof(vk_op_inkling2_loop_ctrl_down_push_constants), {1,   1, 1}, {}, 1);
      ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_up_f32,   "inkling2_loop_ctrl_up_f32",   inkling2_loop_ctrl_up_f32_len,   inkling2_loop_ctrl_up_f32_data,   "main", 6, sizeof(vk_op_inkling2_loop_ctrl_up_push_constants),   {8,   1, 1}, {}, 1);
  
-@@ -13405,9 +13406,6 @@ static void ggml_vk_inkling2_dispatch_fused(ggml_backend_vk_context * ctx, vk_co
+@@ -14099,9 +14100,6 @@ static void ggml_vk_inkling2_dispatch_fused(ggml_backend_vk_context * ctx, vk_co
          const ggml_tensor * cur      = has_norm ? node->src[0] : cc->src[1];
          const ggml_tensor * query    = has_rep ? rep->src[0] : mm1->src[1];
  
@@ -32,7 +32,7 @@ index 5819d046c..54dcb6d7f 100644
          vk_subbuffer st_buf = ggml_vk_tensor_subbuffer(ctx, stack, true);
          vk_subbuffer cu_buf = ggml_vk_tensor_subbuffer(ctx, cur, true);
          vk_subbuffer q_buf  = ggml_vk_tensor_subbuffer(ctx, query, true);
-@@ -13430,6 +13428,14 @@ static void ggml_vk_inkling2_dispatch_fused(ggml_backend_vk_context * ctx, vk_co
+@@ -14124,6 +14122,14 @@ static void ggml_vk_inkling2_dispatch_fused(ggml_backend_vk_context * ctx, vk_co
          pc.eps       = has_norm ? ggml_get_op_params_f32(node, 0) : 0.0f;
          pc.scale     = ggml_get_op_params_f32(sm, 0);
  
@@ -192,10 +192,10 @@ index 000000000..9c4a86520
 +    }
 +}
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
-index 69866741c..d3168f7f3 100644
+index a0cf4be9f..9b1239273 100644
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
 +++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
-@@ -1137,6 +1137,7 @@ void process_shaders() {
+@@ -1149,6 +1149,7 @@ void process_shaders() {
      string_to_spv("inkling2_l2_clip_f32",        "inkling2_l2_clip.comp",        {});
      string_to_spv("inkling2_short_conv_f32",     "inkling2_short_conv.comp",     {});
      string_to_spv("inkling2_depth_mix_f32",      "inkling2_depth_mix.comp",      {});
@@ -204,16 +204,16 @@ index 69866741c..d3168f7f3 100644
      string_to_spv("inkling2_loop_ctrl_up_f32",   "inkling2_loop_ctrl_up.comp",   {});
  
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index fba1258cc..63344b74e 100644
+index ee481f5f3..461390856 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -12160,6 +12160,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -12417,6 +12417,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+             test_cases.emplace_back(new test_depth_mix(n, 4, 1, T));
+             test_cases.emplace_back(new test_depth_mix(n, 4, 3, T));
          }
-         test_cases.emplace_back(new test_depth_mix(2304, 5, 3, T, true));
-         test_cases.emplace_back(new test_depth_mix(100, 2, 2, T));
 +        test_cases.emplace_back(new test_depth_mix(102, 2, 2, T));  // not a multiple of 4: scalar shader
 +        test_cases.emplace_back(new test_depth_mix(5000, 3, 2, T)); // more than one round of the vec4 shader
 +        test_cases.emplace_back(new test_depth_mix(4100, 16, 1, T));
      }
-     for (int64_t T : { 1, 4, 8 }) {
-         test_cases.emplace_back(new test_loop_ctrl(2304, 64, T));
+     test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 1, true));
+     // rows of cur that are not 16 byte aligned

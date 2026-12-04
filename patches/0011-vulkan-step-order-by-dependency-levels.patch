@@ -25,10 +25,10 @@ GGML_VK_LEVEL_ORDER=0 switches it off.
  2 files changed, 352 insertions(+)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-index 9de86b687..7475bd149 100644
+index 8ddeaf20e..36d76e2f3 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-@@ -1348,6 +1348,12 @@ struct ggml_backend_vk_context {
+@@ -1378,6 +1378,12 @@ struct ggml_backend_vk_context {
      // True when the K dimension in prealloc_y is padded.
      bool prealloc_y_last_k_padded {};
  
@@ -42,11 +42,12 @@ index 9de86b687..7475bd149 100644
      std::vector<const ggml_tensor *> unsynced_nodes_written;
      std::vector<const ggml_tensor *> unsynced_nodes_read;
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 216dcb028..658d742d0 100644
+index acec99d9b..53b5ced58 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -1,5 +1,8 @@
- #include "ggml-vulkan-common.h"
+@@ -4,6 +4,9 @@
+ #define GGML_COMMON_IMPL_CPP
+ #include "ggml-common.h"
  
 +// ours: step order by dependency levels, see ggml_vk_level_order
 +static uint64_t ggml_vk_level_order_signature(const ggml_cgraph * graph, int * n_real, const ggml_tensor ** first);
@@ -54,7 +55,7 @@ index 216dcb028..658d742d0 100644
  static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
      vk::PhysicalDeviceProperties props = device.getProperties();
  
-@@ -16715,6 +16718,33 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -17409,6 +17412,33 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
          submit_count++;
      };
  
@@ -88,7 +89,7 @@ index 216dcb028..658d742d0 100644
      for (int i = 0; i < cgraph->n_nodes; i++) {
          if (first_node_in_batch) {
              submit_node_idx = i;
-@@ -17021,6 +17051,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -17715,6 +17745,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
              }
          }
  
@@ -100,7 +101,7 @@ index 216dcb028..658d742d0 100644
          if (enqueued) {
              if (fusion_string && ctx->device->fusion_stats_enabled.load(std::memory_order_relaxed)) {
                  std::string label = fusion_string;
-@@ -17052,6 +17087,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -17746,6 +17781,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
  
      ctx->last_total_flops = total_flops;
  
@@ -111,7 +112,7 @@ index 216dcb028..658d742d0 100644
      if (vk_perf_logger_enabled) {
          // End the command buffer and submit/wait
          GGML_ASSERT(!ctx->compute_ctx.expired());
-@@ -17242,6 +17281,310 @@ static int ggml_vk_inkling2_match_len_opt(const ggml_cgraph * cgraph, int i) {
+@@ -17936,6 +17975,310 @@ static int ggml_vk_inkling2_match_len_opt(const ggml_cgraph * cgraph, int i) {
      }
  }
  
@@ -422,7 +423,7 @@ index 216dcb028..658d742d0 100644
  void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, struct ggml_backend_graph_optimize_params * params)
  {
      VK_LOG_DEBUG("ggml_vk_graph_optimize(" << graph->n_nodes << " nodes)");
-@@ -17683,6 +18026,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+@@ -18377,6 +18720,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
      for (int i = 0; i < graph->n_nodes; ++i) {
          graph->nodes[i] = new_order[i];
      }
@@ -432,6 +433,3 @@ index 216dcb028..658d742d0 100644
  }
  
  static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
--- 
-2.56.1
-

@@ -38,7 +38,7 @@ python3 scripts/sync-opencode-models.py
 |---|---|
 | [GUIDE.md](GUIDE.md) | The server's setup guide and the running work log. Edited on the server at `/ai/GUIDE.md`, mirrored here. |
 | [bench/](bench/) | Speed and correctness tests, and every result so far ([bench/results.md](bench/results.md)). |
-| [sources/](sources/) | The source code of both engines with our patches applied, ready to build: `sources/llama.cpp` (llama.cpp `8e23278c7` + the patches below; identical to the build that runs on the server) and `sources/tokenwing` (TokenWing `2397632` + `patches/tokenwing`). Each starts as the unchanged upstream snapshot, followed by one commit per patch. Both are MIT-licensed; see the `LICENSE` in each folder. |
+| [sources/](sources/) | The source code of both engines with our patches applied, ready to build: `sources/llama.cpp` (llama.cpp `7a7142b20` + the patches below) and `sources/tokenwing` (TokenWing `2397632` + `patches/tokenwing`). Each starts as the unchanged upstream snapshot, followed by one commit per patch. Both are MIT-licensed; see the `LICENSE` in each folder. |
 | [patches/](patches/) | The changes to llama.cpp, as patch files on top of one upstream commit. See [patches/README.md](patches/README.md). |
 | [server/](server/) | Copies of the server's own files: the router's menu (`models.ini`), `run-server`, the boot services (`ai-router.service`, `ai-perf-mode.service`), the `ai` command, the engine starters (`engines/`), the launcher scripts, `build-all.sh`, `perf-mode.sh`. No keys. |
 | [scripts/](scripts/) | Helpers that talk to the server over SSH. |
