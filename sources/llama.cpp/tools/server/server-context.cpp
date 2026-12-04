@@ -2052,6 +2052,8 @@ private:
         if (task.need_sampling()) {
             try {
                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+                // ours: the server reads the candidates of a token (for n_probs) right after sampling it
+                common_sampler_set_direct(slot.smpl.get(), true);
             } catch (std::exception & e) {
                 std::string err_msg = std::string("Failed to initialize samplers: ") + e.what();
                 send_error(task, err_msg, ERROR_TYPE_INVALID_REQUEST);

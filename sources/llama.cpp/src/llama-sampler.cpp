@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-vocab.h"
 #include "llama-grammar.h"
+#include "llama-expf-avx2.h"
 
 #include "ggml-cpp.h"
 
@@ -10,6 +11,8 @@
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
+#include <climits>
+#include <cstddef>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -1154,6 +1157,246 @@ static const char * llama_sampler_dist_name(const struct llama_sampler * smpl) {
     return sctx->get_name();
 }
 
+#ifdef LLAMA_HAVE_EXPF4
+// One check per process: is llama_expf4 the C library's expf on this machine? About 2.2 million values over the whole
+// range the fast path uses, both signs. A C library with another expf (or LLAMA_SAMPLER_DIST_FAST=0) keeps the plain loop.
+LLAMA_EXPF4_TARGET static bool llama_sampler_dist_fast_check() {
+    for (uint32_t sign = 0; sign < 2; sign++) {
+        for (uint32_t b = 0; b < 0x42b00000u; b += 4*1021u) {
+            alignas(16) float xs[4], ys[4];
+            for (uint32_t j = 0; j < 4; j++) {
+                const uint32_t bits = std::min(b + j*1021u, 0x42afffffu) | (sign << 31);
+                memcpy(&xs[j], &bits, 4);
+            }
+            _mm_store_ps(ys, llama_expf4(_mm_load_ps(xs)));
+            for (uint32_t j = 0; j < 4; j++) {
+                const float ref = expf(xs[j]);
+                if (memcmp(&ref, &ys[j], 4) != 0) {
+                    LLAMA_LOG_WARN("%s: this C library's expf differs from the vector version (x = %a): the plain sampling loop is used\n", __func__, (double) xs[j]);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static bool llama_sampler_dist_fast_ok() {
+    static const bool ok = !(getenv("LLAMA_SAMPLER_DIST_FAST") && atoi(getenv("LLAMA_SAMPLER_DIST_FAST")) == 0) &&
+                           llama_expf4_cpu_ok() && llama_sampler_dist_fast_check();
+    return ok;
+}
+
+// the logits of 8 consecutive candidates (12 bytes each: id, logit, p) as one vector, with three plain loads
+LLAMA_EXPF4_TARGET static inline __m256 llama_token_data_logits8(const llama_token_data * d) {
+    const int32_t * w = (const int32_t *) d;                                   // 24 words: the logits are words 1, 4, 7, ..., 22
+    const __m256i a = _mm256_loadu_si256((const __m256i *) (w));
+    const __m256i b = _mm256_loadu_si256((const __m256i *) (w + 8));
+    const __m256i c = _mm256_loadu_si256((const __m256i *) (w + 16));
+    __m256i r = _mm256_permutevar8x32_epi32(a, _mm256_setr_epi32(1, 4, 7, 0, 0, 0, 0, 0));
+    r = _mm256_blend_epi32(r, _mm256_permutevar8x32_epi32(b, _mm256_setr_epi32(0, 0, 0, 2, 5, 0, 0, 0)), 0x18);
+    r = _mm256_blend_epi32(r, _mm256_permutevar8x32_epi32(c, _mm256_setr_epi32(0, 0, 0, 0, 0, 0, 3, 6)), 0xe0);
+    return _mm256_castsi256_ps(r);
+}
+
+// p / sum for 4 values, rounded to float: the bits of the double division, mostly without dividing.
+// p * (1/sum) is within 2 steps of the correctly rounded double quotient, so both round to the same float unless the
+// product lies within a few steps of the halfway point between two floats; then (and for results near the float
+// range's lower end, which round at another bit) the real division is done. Needs sum >= 1.
+LLAMA_EXPF4_TARGET static inline __m128 llama_dist_norm4(__m128 p, __m256d vsum, __m256d vinv) {
+    const __m256d pd = _mm256_cvtps_pd(p);
+    __m256d m = _mm256_mul_pd(pd, vinv);
+    const __m256i low  = _mm256_and_si256(_mm256_castpd_si256(m), _mm256_set1_epi64x(0x1fffffff));   // the 29 bits below a float's precision
+    const __m256i off  = _mm256_sub_epi64(low, _mm256_set1_epi64x(0x10000000 - 4));                  // 0..8: within 4 steps of halfway
+    const __m256i near = _mm256_and_si256(_mm256_cmpgt_epi64(off, _mm256_set1_epi64x(-1)), _mm256_cmpgt_epi64(_mm256_set1_epi64x(9), off));
+    const __m256d tiny = _mm256_and_pd(_mm256_cmp_pd(m, _mm256_set1_pd(0x1p-120), _CMP_LT_OQ), _mm256_cmp_pd(pd, _mm256_setzero_pd(), _CMP_NEQ_OQ));
+    if (_mm256_movemask_pd(_mm256_or_pd(_mm256_castsi256_pd(near), tiny)) != 0) {
+        m = _mm256_div_pd(pd, vsum);
+    }
+    return _mm256_cvtpd_ps(m);
+}
+
+// The plain loop of llama_sampler_dist_apply on a plain array of logits, with the same results bit for bit:
+//  - exp() with 4-value vectors that return what expf() returns (llama-expf-avx2.h); values outside its range go to expf()
+//  - the sum is still added one value after the other in token order (a sum of doubles depends on the order), and the
+//    running sum is noted every 512 values, so the pick only replays one block instead of running from the start
+// p_out[i] becomes exp(logit[i] - max) and *p_sum their sum; the probabilities p_out[i] / *p_sum are left to the caller.
+// max_given: the plain loop takes the first logit as the maximum when the list is marked as sorted.
+// Returns the index of the pick, or -1 without drawing a random number when the logits have values the plain loop
+// must handle itself (a NaN, an infinite maximum).
+LLAMA_EXPF4_TARGET static int64_t llama_sampler_dist_core(std::mt19937 & rng, const float * l, size_t n, const float * max_given, float * pb, double * p_sum) {
+    constexpr size_t n_block = 512;
+
+    const size_t n8  = n & ~(size_t) 7;
+    const size_t n32 = n & ~(size_t) 31;
+
+    static thread_local std::vector<double> marks;
+    if (marks.size() < n/n_block + 2) {
+        marks.resize(n/n_block + 2);
+    }
+    double * mk = marks.data();
+
+    // the largest logit (the maximum does not depend on the order; a NaN anywhere goes to the plain loop)
+    float max_l = l[0];
+    {
+        __m256 m0 = _mm256_set1_ps(max_l), m1 = m0, m2 = m0, m3 = m0;
+        __m256 un = _mm256_setzero_ps();
+        size_t i = 0;
+        for (; i < n32; i += 32) {
+            const __m256 x0 = _mm256_loadu_ps(l + i), x1 = _mm256_loadu_ps(l + i + 8), x2 = _mm256_loadu_ps(l + i + 16), x3 = _mm256_loadu_ps(l + i + 24);
+            un = _mm256_or_ps(un, _mm256_or_ps(_mm256_cmp_ps(x0, x1, _CMP_UNORD_Q), _mm256_cmp_ps(x2, x3, _CMP_UNORD_Q)));
+            m0 = _mm256_max_ps(x0, m0);
+            m1 = _mm256_max_ps(x1, m1);
+            m2 = _mm256_max_ps(x2, m2);
+            m3 = _mm256_max_ps(x3, m3);
+        }
+        alignas(32) float m8[8];
+        _mm256_store_ps(m8, _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3)));
+        bool has_nan = _mm256_movemask_ps(un) != 0;
+        for (int j = 0; j < 8; j++) {
+            max_l = std::max(max_l, m8[j]);
+        }
+        for (; i < n; i++) {
+            has_nan = has_nan || l[i] != l[i];
+            max_l   = std::max(max_l, l[i]);
+        }
+        if (max_given) {
+            max_l = *max_given;
+        }
+        if (has_nan || !std::isfinite(max_l)) {
+            return -1;
+        }
+    }
+
+    // exp(logit - max) and the sum of all of them, added in token order
+    const __m256 vmax_l = _mm256_set1_ps(max_l);
+    const __m256 vuflow = _mm256_set1_ps(-0x1.9fe368p6f);   // below this (about -103.97) expf() returns 0
+    double sum_cum = 0.0f;
+    size_t n_marks = 0;
+    for (size_t i = 0; i < n8; i += 8) {
+        const __m256 x = _mm256_sub_ps(_mm256_loadu_ps(l + i), vmax_l);
+        __m256 p;
+        if (llama_expf4_in_range(x)) {
+            p = _mm256_set_m128(llama_expf4(_mm256_extractf128_ps(x, 1)), llama_expf4(_mm256_castps256_ps128(x)));
+        } else {
+            // expf() is exactly 0 below its underflow limit (tokens a grammar ruled out have -infinity; a low
+            // temperature spreads the logits widely): those lanes are set to 0 here. If the other lanes are in the
+            // vector's range it does them; anything else (the narrow band of subnormal results) goes to expf().
+            const __m256 zero = _mm256_cmp_ps(x, vuflow, _CMP_LT_OQ);
+            const __m256 xr   = _mm256_andnot_ps(zero, x);
+            if (llama_expf4_in_range(xr)) {
+                p = _mm256_andnot_ps(zero, _mm256_set_m128(llama_expf4(_mm256_extractf128_ps(xr, 1)), llama_expf4(_mm256_castps256_ps128(xr))));
+            } else {
+                alignas(32) float xs[8];
+                _mm256_store_ps(xs, x);
+                for (int j = 0; j < 8; j++) {
+                    xs[j] = expf(xs[j]);
+                }
+                p = _mm256_load_ps(xs);
+            }
+        }
+        _mm256_storeu_ps(pb + i, p);
+        alignas(32) double pd[8];
+        _mm256_store_pd(pd,     _mm256_cvtps_pd(_mm256_castps256_ps128(p)));
+        _mm256_store_pd(pd + 4, _mm256_cvtps_pd(_mm256_extractf128_ps(p, 1)));
+        sum_cum += pd[0]; sum_cum += pd[1]; sum_cum += pd[2]; sum_cum += pd[3];
+        sum_cum += pd[4]; sum_cum += pd[5]; sum_cum += pd[6]; sum_cum += pd[7];
+        if (((i + 8) & (n_block - 1)) == 0) {
+            mk[n_marks++] = sum_cum;   // the running sum after n_marks*512 values
+        }
+    }
+    for (size_t i = n8; i < n; i++) {
+        const float p = expf(l[i] - max_l);
+        pb[i] = p;
+        sum_cum += p;
+    }
+    if (!std::isfinite(sum_cum) || !(sum_cum > 0.0)) {
+        return -1;
+    }
+
+    // from here on nothing can fail: draw the random number and pick, as the plain loop does
+    std::uniform_real_distribution<double> dist(0.0f, 1.0f);
+    const double rnd     = dist(rng);
+    const double sum_tgt = sum_cum*rnd;
+
+    size_t blk = 0;
+    while (blk < n_marks && !(mk[blk] >= sum_tgt)) {   // the running sum never falls, so the first block whose end reaches the target has the pick
+        blk++;
+    }
+    double sum_run  = blk > 0 ? mk[blk - 1] : 0.0;
+    size_t selected = n - 1;
+    for (size_t i = blk*n_block; i < n; i++) {
+        sum_run += pb[i];
+        if (sum_run >= sum_tgt) {
+            selected = i;
+            break;
+        }
+    }
+
+    *p_sum = sum_cum;
+    return (int64_t) selected;
+}
+
+// llama_sampler_dist_apply for a large candidate list: the logits go into a plain array, the core above does the work,
+// and the probabilities p / sum are written back (the bits of the plain loop's double division, llama_dist_norm4).
+// Returns false with the list untouched and no random number drawn when the core does not apply.
+LLAMA_EXPF4_TARGET static bool llama_sampler_dist_apply_fast(llama_token_data_array * cur_p, std::mt19937 & rng) {
+    static_assert(sizeof(llama_token_data) == 12 && offsetof(llama_token_data, logit) == 4 && offsetof(llama_token_data, p) == 8, "layout");
+
+    const size_t n  = cur_p->size;
+    const size_t n8 = n & ~(size_t) 7;
+    llama_token_data * d = cur_p->data;
+
+    static thread_local std::vector<float> lbuf, pbuf;
+    if (lbuf.size() < n) {
+        lbuf.resize(n);
+        pbuf.resize(n);
+    }
+    float * lb = lbuf.data();
+    float * pb = pbuf.data();
+
+    for (size_t i = 0; i < n8; i += 8) {
+        _mm256_storeu_ps(lb + i, llama_token_data_logits8(d + i));
+    }
+    for (size_t i = n8; i < n; i++) {
+        lb[i] = d[i].logit;
+    }
+
+    double sum_cum = 0.0;
+    const float first = d[0].logit;
+    const int64_t selected = llama_sampler_dist_core(rng, lb, n, cur_p->sorted ? &first : nullptr, pb, &sum_cum);
+    if (selected < 0) {
+        return false;
+    }
+
+    const __m256d vsum = _mm256_set1_pd(sum_cum);
+    const __m256d vinv = _mm256_set1_pd(1.0/sum_cum);
+    const bool use_inv = sum_cum >= 1.0;
+    for (size_t i = 0; i < n8; i += 8) {
+        __m128 q0, q1;
+        if (use_inv) {
+            q0 = llama_dist_norm4(_mm_loadu_ps(pb + i),     vsum, vinv);
+            q1 = llama_dist_norm4(_mm_loadu_ps(pb + i + 4), vsum, vinv);
+        } else {
+            q0 = _mm256_cvtpd_ps(_mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(pb + i)),     vsum));
+            q1 = _mm256_cvtpd_ps(_mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(pb + i + 4)), vsum));
+        }
+        alignas(32) float q[8];
+        _mm_store_ps(q, q0);
+        _mm_store_ps(q + 4, q1);
+        d[i + 0].p = q[0]; d[i + 1].p = q[1]; d[i + 2].p = q[2]; d[i + 3].p = q[3];
+        d[i + 4].p = q[4]; d[i + 5].p = q[5]; d[i + 6].p = q[6]; d[i + 7].p = q[7];
+    }
+    for (size_t i = n8; i < n; i++) {
+        d[i].p = pb[i];
+        d[i].p /= sum_cum;
+    }
+
+    cur_p->selected = selected;
+    return true;
+}
+#endif
+
 static void llama_sampler_dist_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (llama_sampler_dist *) smpl->ctx;
 
@@ -1173,6 +1416,13 @@ static void llama_sampler_dist_apply(struct llama_sampler * smpl, llama_token_da
         cur_p->data[0].p = 1.0f;
         return;
     }
+
+#ifdef LLAMA_HAVE_EXPF4
+    // a large list (a model's whole vocabulary when no top-k/top-p cuts it): the same computation with vectors
+    if (cur_p->size >= 1024 && llama_sampler_dist_fast_ok() && llama_sampler_dist_apply_fast(cur_p, ctx->rng)) {
+        return;
+    }
+#endif
 
     // max logit for numerical stability
     float max_l = cur_p->data[0].logit;
@@ -1402,6 +1652,39 @@ static struct llama_sampler_i llama_sampler_dist_i = {
     /* .backend_reset     = */ llama_sampler_dist_backend_reset,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_dist>,
 };
+
+// ours: the dist sampler applied straight to an array of logits (see llama.h)
+int32_t llama_sampler_dist_sample_logits(struct llama_sampler * smpl, const float * logits, size_t n, float * p_out, double * p_sum) {
+#ifdef LLAMA_HAVE_EXPF4
+    if (smpl == nullptr || smpl->iface != &llama_sampler_dist_i || logits == nullptr || p_out == nullptr || p_sum == nullptr ||
+            n < 1024 || n > (size_t) INT32_MAX || !llama_sampler_dist_fast_ok()) {
+        return -1;
+    }
+    auto * ctx = (llama_sampler_dist *) smpl->ctx;
+    return (int32_t) llama_sampler_dist_core(ctx->rng, logits, n, nullptr, p_out, p_sum);
+#else
+    (void) smpl; (void) logits; (void) n; (void) p_out; (void) p_sum;
+    return -1;
+#endif
+}
+
+// ours: the dist sampler at the end of a chain whose other samplers are all switched off, or NULL (see llama.h)
+struct llama_sampler * llama_sampler_chain_dist_only(struct llama_sampler * chain_smpl) {
+    if (chain_smpl == nullptr || chain_smpl->iface != &llama_sampler_chain_i) {
+        return nullptr;
+    }
+    auto * chain = (llama_sampler_chain *) chain_smpl->ctx;
+    if (chain->is_init || chain->samplers.empty()) {   // is_init: samplers of this chain run on the card
+        return nullptr;
+    }
+    for (size_t i = 0; i + 1 < chain->samplers.size(); i++) {
+        if (chain->samplers[i].ptr->iface != &llama_sampler_empty_i) {
+            return nullptr;
+        }
+    }
+    struct llama_sampler * last = chain->samplers.back().ptr;
+    return last->iface == &llama_sampler_dist_i ? last : nullptr;
+}
 
 struct llama_sampler * llama_sampler_init_dist(uint32_t seed) {
     auto seed_cur = get_rng_seed(seed);
