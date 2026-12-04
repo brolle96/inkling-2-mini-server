@@ -5095,7 +5095,7 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.mstream     =*/ ctx_moe_stream(),
-        /*.mstream_gen =*/ ctx_moe_stream() ? ctx_moe_stream()->graph_gen ^ (ctx_moe_stream()->ne_gpu_graph() ? 0x80000000u : 0u) : 0u,   // a needed-early one-token graph is not reused in another kind of call
+        /*.mstream_gen =*/ ctx_moe_stream() ? ctx_moe_stream()->graph_gen ^ (ctx_moe_stream()->ne_gpu_graph() ? 0x80000000u : 0u) ^ (ctx_moe_stream()->ps_ub ? 0x40000000u : 0u) : 0u,   // a needed-early or prompt-split graph is not reused in another kind of call
         /*.prec_policy =*/ &model.prec_policy,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,

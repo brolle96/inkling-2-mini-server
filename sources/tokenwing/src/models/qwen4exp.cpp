@@ -388,10 +388,17 @@ llama_model_qwen4exp::graph::build_hc_mix(
         // one matmul for both: the hc_down rows, then the hc_inject rows
         const int64_t n_lo = w_down_inject->ne[1] - hc;
         ggml_tensor * lo_inject = build_lora_mm(w_down_inject, xn);
-        // scale the combined rows before the split; both lo and inject use 1/hc
-        lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
-        lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
-        inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
+        if (nt == 1 && mstream && mstream->p1.hc_silu) {
+            // view at offset 0 of a [n_lo+hc, 1] tensor is contiguous, so scale+silu(+q8_1) fuses cleanly
+            lo     = ggml_scale(ctx0, ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0), 1.0f / (float) hc);
+            qwen4exp_fuse_tag(lo, GGML_FUSE_TAG_SCALE_SILU | (mstream->p1.hc_q8 ? GGML_FUSE_TAG_Q8_1 : 0));
+            inject = ggml_scale(ctx0, ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo)), 1.0f / (float) hc);
+        } else {
+            // scale the combined rows before the split; both lo and inject use 1/hc
+            lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
+            lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
+            inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
+        }
         cb(inject, "hc_inject", il);
     } else {
         lo = ggml_scale(ctx0, build_lora_mm(w_down, xn), 1.0f / (float) hc);
@@ -685,7 +692,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
             // MOE_STREAM_SHEXP_FIRST_ONLY=1: the shared expert is still built first (so the GPU computes it while the CPU
             // computes the routed experts), but no guess input is made from it: the guess reads this layer's own router
             // input, without the extra hyper-connection combine and mix on the GPU
-            if (!shexp_first_only && !(mstream && mstream->guess_cheap() && n_tokens == 1)) {   // (the cheap guess reads no guess input)
+            if (!shexp_first_only && !(mstream && mstream->guess_cheap() && n_tokens <= 4)) {   // (the cheap guess reads no guess input)
                 hc_guess_fused = guess_hc_fused;
                 base  = shexp ? build_hc_combine(res_hc, shexp, ffn_mix.inject, -1) : res_hc;
                 hc_guess_fused = false;
@@ -705,16 +712,30 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         moe_guess_finish_in(model, il, base, base ? guess_in : nullptr, g);
 
         ggml_tensor * ffn_in_n = cur;   // a word-start source's guess input without --moe-stream-pred-shared
-        if (rs_window_on) {
+        static const bool shexp_window_on = !getenv("QWEN4_SHEXP_WINDOW") || atoi(getenv("QWEN4_SHEXP_WINDOW")) != 0;
+        const bool shexp_want_window = shexp_window_on && base == nullptr &&
+            mstream && (mstream->ne_gpu_graph() || mstream->ps_wants(n_tokens)) && n_tokens <= 4 && params.lm_phase == 0;
+        if (shexp_want_window && shexp == nullptr) {
+            shexp = build_layer_shexp(cur, il);
+        }
+        const bool shexp_in_window = shexp_want_window && shexp != nullptr;
+        if (rs_window_on || shexp_in_window) {
             const int  il_next  = il + 1;
-            const bool pre_next = il_next < lm_e && hparams.is_recr(il_next);
-            if (!conv_defer.empty() || pre_next) {
-                llm_graph_input_rs * inp_rs = inp->get_recr();
-                moe_window_nodes = [this, inp_rs, il_next, pre_next]() {
-                    for (ggml_tensor * c : conv_defer) {
-                        ggml_build_forward_expand(gf, c);
+            const bool pre_next = rs_window_on && il_next < lm_e && hparams.is_recr(il_next);
+            const bool has_conv = rs_window_on && !conv_defer.empty();
+            if (has_conv || pre_next || shexp_in_window) {
+                llm_graph_input_rs * inp_rs = rs_window_on ? inp->get_recr() : nullptr;
+                ggml_tensor * w_shexp = shexp_in_window ? shexp : nullptr;
+                moe_window_nodes = [this, inp_rs, il_next, pre_next, has_conv, w_shexp]() {
+                    if (w_shexp != nullptr) {
+                        ggml_build_forward_expand(gf, w_shexp);
                     }
-                    conv_defer.clear();
+                    if (has_conv) {
+                        for (ggml_tensor * c : conv_defer) {
+                            ggml_build_forward_expand(gf, c);
+                        }
+                        conv_defer.clear();
+                    }
                     if (pre_next) {   // the same gathers build_conv_state_at and build_layer_attn_linear would build
                         ggml_tensor * conv_all = inp_rs->mctx->get_r_l(il_next);
                         ggml_tensor * ssm_all  = inp_rs->mctx->get_s_l(il_next);
@@ -729,7 +750,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
             }
         }
         cur = build_layer_ffn(cur, il, &g, shexp);
-        if (rs_window_on) {
+        if (rs_window_on || shexp_in_window) {
             run_moe_window();   // a layer whose MoE has no window (a whole VRAM layer): here, after its routed experts
         }
         if (cur == nullptr) {   // the routed experts + shared expert + HC combine come later, in the layer's expert graph

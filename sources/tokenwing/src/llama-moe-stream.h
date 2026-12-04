@@ -2142,7 +2142,7 @@ struct llama_moe_stream {
         for (auto & slp : layers) {
             if (slp) {
                 slp->decode_phase = decode;
-                slp->cp_on        = cp_ready_flag && decode && n_tok == 1 && !slp->cp_slot.empty();   // MOE_COPROC
+                slp->cp_on        = cp_ready_flag && decode && n_tok >= 1 && n_tok <= 4 && !slp->cp_slot.empty();   // MOE_COPROC (1-token decode + <=4-token MTP verify)
             }
         }
         if (ctx != nullptr && ctx != ctx_last) {
@@ -2429,7 +2429,7 @@ struct llama_moe_stream {
     int64_t               ps_ubatches = 0, ps_splits = 0;
     bool                  ps_unfit_said = false;
     bool ps_wants(int64_t n_tok) const {            // the graph builder and ps_ubatch: the same rule
-        return ps_slot != nullptr && ne_gpu && vp_on() && vp_n_launch > 0 && !decode_phase && n_tok > 1 && n_tok <= ps_rows && !waves_on_gpu(n_tok);
+        return ps_slot != nullptr && ne_gpu && vp_on() && vp_n_launch > 0 && (!decode_phase || n_tok <= 4) && n_tok > 1 && n_tok <= ps_rows && !waves_on_gpu(n_tok);
     }
     // --moe-stream-gpu-wave-skip-zero: n_zero when the LAST n_zero experts of this weight tensor (a GPU wave's tail tensor or
     // g1-ahead set view, a layer's pool or its start-size view, the VRAM pool) are the all-zero slices, else 0 (then the matmul is not marked)
@@ -2441,7 +2441,9 @@ struct llama_moe_stream {
         if (ps_ub) {
             ps_ubatches += 1;
             ne_call_start();
-            psplit_ubatch_start();
+            if (!decode_phase) {
+                psplit_ubatch_start();
+            }
         }
     }
     // In a prompt-split ubatch, at layer L's remap op the next streamed layer's

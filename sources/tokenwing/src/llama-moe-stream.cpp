@@ -17483,7 +17483,7 @@ void llama_moe_stream::vf_cb_settle(vf_job_t & j) {
 template <bool FIXED>
 void llama_moe_stream::vf_call_start_t(bool decode, int32_t n_tok) {
     std::unique_lock<std::mutex> lock(mtx);
-    vf_call_one = decode && n_tok == 1 && vf_word_ctx;
+    vf_call_one = decode && n_tok <= 4 && vf_word_ctx;
     int32_t max_marks = 0;
     for (const int32_t il : il_of_moe) {
         max_marks = std::max(max_marks, layers[il]->vf_n_marks + layers[il]->vf_n_cb);   // and the copy-backs in flight
@@ -24886,6 +24886,7 @@ struct llama_moe_stream::cp_state {
     };
     std::vector<group_t> G;
     struct layer_t {
+        static constexpr int32_t CP_MAX_TOK = 4;
         llama_moe_stream * mgr = nullptr;
         int32_t il       = -1;
         int32_t group    = -1;
@@ -24898,10 +24899,16 @@ struct llama_moe_stream::cp_state {
         ggml_cgraph  * gf    = nullptr;
         ggml_gallocr_t ga    = nullptr;
         ggml_tensor * x = nullptr, * ids = nullptr, * out = nullptr;
-        bool                 launched = false;   // this call's graph is enqueued
-        std::vector<int32_t> ids2;               // [k] the card's places of this call's pairs
-        std::vector<uint8_t> served;             // [k]
-        std::vector<float>   back;               // [n_embd*k] (used when the card gives no page-locked memory)
+        ggml_context * ctx_g4 = nullptr;
+        ggml_cgraph  * gf4    = nullptr;
+        ggml_gallocr_t ga4    = nullptr;
+        ggml_tensor * x4 = nullptr, * ids4 = nullptr, * out4 = nullptr;
+        bool                 launched    = false;   // this call's graph is enqueued
+        int32_t              launched_nt = 0;       // tokens in the enqueued graph (1..CP_MAX_TOK)
+        std::vector<int32_t> ids2;               // [k*CP_MAX_TOK] the card's places of this call's pairs
+        std::vector<uint8_t> served;             // [k*CP_MAX_TOK]
+        std::vector<float>   x4_h;               // [n_embd*CP_MAX_TOK] padded input staging for 2..CP_MAX_TOK
+        std::vector<float>   back;               // [n_embd*k*CP_MAX_TOK] (used when the card gives no page-locked memory)
         float *              back_p = nullptr;   // where the card's result lands: page-locked memory of the card's driver, or back
     };
     ggml_backend_buffer_t buf_host = nullptr;    // the page-locked memory of all layers' results
@@ -25027,9 +25034,10 @@ bool llama_moe_stream::cp_setup(bool swiglu_clamp_arch, const std::vector<float>
         L->n_embd = Gq.g0;
         L->gu = Gq.gu;
         L->dn = Gq.dn;
-        L->ids2.assign((size_t) k, 0);
-        L->served.assign((size_t) k, 0);
-        L->back.assign((size_t) (Gq.d1*k), 0.0f);
+        L->ids2.assign((size_t) (k * cp_state::layer_t::CP_MAX_TOK), 0);
+        L->served.assign((size_t) (k * cp_state::layer_t::CP_MAX_TOK), 0);
+        L->x4_h.assign((size_t) (Gq.g0 * cp_state::layer_t::CP_MAX_TOK), 0.0f);
+        L->back.assign((size_t) (Gq.d1 * k * cp_state::layer_t::CP_MAX_TOK), 0.0f);
         cp->L[(size_t) w.il] = std::move(L);
     }
     cp->buf_w = ggml_backend_alloc_ctx_tensors(cp->ctx_w, cp->be);
@@ -25122,6 +25130,28 @@ bool llama_moe_stream::cp_setup(bool swiglu_clamp_arch, const std::vector<float>
         if (!ggml_gallocr_alloc_graph(L.ga, L.gf)) {
             moe_stream_fail("MOE_COPROC: layer %d: the card refused the graph's buffer", w.il);
         }
+        // small-batch graph (CP_MAX_TOK tokens) for MTP verify calls, reusing the exact same L.gu / L.dn weights
+        {
+            ggml_init_params ip = { ggml_tensor_overhead()*16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+            L.ctx_g4 = ggml_init(ip);
+        }
+        ggml_context * c4 = L.ctx_g4;
+        L.x4   = ggml_new_tensor_3d(c4, GGML_TYPE_F32, L.n_embd, 1, cp_state::layer_t::CP_MAX_TOK);
+        L.ids4 = ggml_new_tensor_2d(c4, GGML_TYPE_I32, k, cp_state::layer_t::CP_MAX_TOK);
+        ggml_set_input(L.x4);
+        ggml_set_input(L.ids4);
+        ggml_tensor * guo4 = ggml_mul_mat_id(c4, L.gu, L.x4, L.ids4);
+        ggml_tensor * g4 = ggml_view_3d(c4, guo4, n_ff, guo4->ne[1], guo4->ne[2], guo4->nb[1], guo4->nb[2], 0);
+        ggml_tensor * u4 = ggml_view_3d(c4, guo4, n_ff, guo4->ne[1], guo4->ne[2], guo4->nb[1], guo4->nb[2], n_ff*guo4->nb[0]);
+        ggml_tensor * act4 = lim > 1e-6f ? ggml_swiglu_clamp(c4, g4, u4, lim) : ggml_swiglu_split(c4, g4, u4);
+        L.out4 = ggml_mul_mat_id(c4, L.dn, act4, L.ids4);
+        ggml_set_output(L.out4);
+        L.gf4 = ggml_new_graph_custom(c4, 16, false);
+        ggml_build_forward_expand(L.gf4, L.out4);
+        L.ga4 = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cp->be));
+        if (!ggml_gallocr_alloc_graph(L.ga4, L.gf4)) {
+            moe_stream_fail("MOE_COPROC: layer %d: the card refused the 4-token graph's buffer", w.il);
+        }
     }
     for (const auto & Gq : groups) {   // the zero slices and the pad place behind them, once per group
         ggml_backend_tensor_memset(Gq.gu, 0, (size_t) Gq.z0*2*Gq.nb_g, (size_t) (k + 1)*2*Gq.nb_g);
@@ -25186,35 +25216,60 @@ void llama_moe_stream::cp_launch_op(ggml_tensor * dst, const ggml_tensor * a, co
     cp_state::layer_t & L = *(cp_state::layer_t *) userdata;
     llama_moe_stream &   m = *L.mgr;
     const llama_moe_stream_layer & sl = *m.layers[(size_t) L.il];
-    L.launched = false;
+    L.launched    = false;
+    L.launched_nt = 0;
     m.cp->n_calls++;
-    if (!sl.cp_on || ggml_nelements(a) != L.k || ggml_nelements(b) != L.n_embd || b->type != GGML_TYPE_F32) {
+    const int32_t nt = (int32_t) a->ne[1];
+    if (!sl.cp_on || a->ne[0] != L.k || nt < 1 || nt > cp_state::layer_t::CP_MAX_TOK ||
+            ggml_nelements(a) != (int64_t) L.k * nt || ggml_nelements(b) != L.n_embd * nt ||
+            b->type != GGML_TYPE_F32 || !ggml_is_contiguous(a) || !ggml_is_contiguous(b)) {
         return;
     }
     const int64_t t0 = ggml_time_us();
     const int32_t * ids = (const int32_t *) a->data;
     int32_t n = 0;
-    for (int32_t j = 0; j < L.k; j++) {
-        const int32_t e = ids[j];
+    const int32_t total_pairs = L.k * nt;
+    for (int32_t idx = 0; idx < total_pairs; idx++) {
+        const int32_t j = idx % L.k;
+        const int32_t e = ids[idx];
         const bool    s = sl.cp_slot[(size_t) e] >= 0 && !(!sl.vx_slot.empty() && sl.vx_slot[(size_t) e] >= 0);   // (the VRAM pool first)
-        L.served[(size_t) j] = s ? 1 : 0;
-        L.ids2[(size_t) j]   = s ? sl.cp_slot[(size_t) e] : L.z0 + j;
+        L.served[(size_t) idx] = s ? 1 : 0;
+        L.ids2[(size_t) idx]   = s ? sl.cp_slot[(size_t) e] : L.z0 + j;
         n += s ? 1 : 0;
     }
     if (n == 0) {
         return;
     }
-    ggml_backend_tensor_set_async(m.cp->be, L.x,   b->data,       0, (size_t) L.n_embd*sizeof(float));
-    ggml_backend_tensor_set_async(m.cp->be, L.ids, L.ids2.data(), 0, (size_t) L.k*sizeof(int32_t));
-    ggml_backend_graph_compute_async(m.cp->be, L.gf);
-    ggml_backend_tensor_get_async(m.cp->be, L.out, L.back_p, 0, (size_t) L.n_embd*(size_t) L.k*sizeof(float));   // queued behind the graph
-    L.launched = true;
+    if (nt == 1) {
+        ggml_backend_tensor_set_async(m.cp->be, L.x,   b->data,       0, (size_t) L.n_embd*sizeof(float));
+        ggml_backend_tensor_set_async(m.cp->be, L.ids, L.ids2.data(), 0, (size_t) L.k*sizeof(int32_t));
+        ggml_backend_graph_compute_async(m.cp->be, L.gf);
+        ggml_backend_tensor_get_async(m.cp->be, L.out, L.back_p, 0, (size_t) L.n_embd*(size_t) L.k*sizeof(float));   // queued behind the graph
+    } else {
+        for (int32_t idx = total_pairs; idx < L.k * cp_state::layer_t::CP_MAX_TOK; idx++) {
+            L.served[(size_t) idx] = 0;
+            L.ids2[(size_t) idx]   = L.z0 + (idx % L.k);
+        }
+        const void * x_src = b->data;
+        if (nt < cp_state::layer_t::CP_MAX_TOK) {
+            memcpy(L.x4_h.data(), b->data, (size_t) L.n_embd * (size_t) nt * sizeof(float));
+            memset(L.x4_h.data() + (size_t) L.n_embd * (size_t) nt, 0,
+                   (size_t) L.n_embd * (size_t) (cp_state::layer_t::CP_MAX_TOK - nt) * sizeof(float));
+            x_src = L.x4_h.data();
+        }
+        ggml_backend_tensor_set_async(m.cp->be, L.x4,   x_src,         0, (size_t) L.n_embd * cp_state::layer_t::CP_MAX_TOK * sizeof(float));
+        ggml_backend_tensor_set_async(m.cp->be, L.ids4, L.ids2.data(), 0, (size_t) L.k * cp_state::layer_t::CP_MAX_TOK * sizeof(int32_t));
+        ggml_backend_graph_compute_async(m.cp->be, L.gf4);
+        ggml_backend_tensor_get_async(m.cp->be, L.out4, L.back_p, 0, (size_t) L.n_embd * (size_t) L.k * (size_t) nt * sizeof(float));
+    }
+    L.launched    = true;
+    L.launched_nt = nt;
     m.cp->n_launch++;
     m.cp->n_pairs += n;
     m.cp->t_launch_us += ggml_time_us() - t0;
 }
 
-// in place on a = the host's ffn_moe_down [n_embd, k, 1]; b = the launch op's result (order only)
+// in place on a = the host's ffn_moe_down [n_embd, k, nt]; b = the launch op's result (order only)
 void llama_moe_stream::cp_join_op(ggml_tensor * dst, const ggml_tensor * a, const ggml_tensor * b, int ith, int nth, void * userdata) {
     (void) a; (void) b; (void) nth;
     if (ith != 0) {
@@ -25229,12 +25284,14 @@ void llama_moe_stream::cp_join_op(ggml_tensor * dst, const ggml_tensor * a, cons
     ggml_backend_synchronize(m.cp->be);
     m.cp->t_wait_us += ggml_time_us() - t0;
     float * o = (float *) dst->data;
-    for (int32_t j = 0; j < L.k; j++) {
-        if (L.served[(size_t) j]) {
-            memcpy(o + (size_t) j*(size_t) L.n_embd, L.back_p + (size_t) j*(size_t) L.n_embd, (size_t) L.n_embd*sizeof(float));
+    const int32_t total_pairs = L.k * L.launched_nt;
+    for (int32_t idx = 0; idx < total_pairs; idx++) {
+        if (L.served[(size_t) idx]) {
+            memcpy(o + (size_t) idx*(size_t) L.n_embd, L.back_p + (size_t) idx*(size_t) L.n_embd, (size_t) L.n_embd*sizeof(float));
         }
     }
-    L.launched = false;
+    L.launched    = false;
+    L.launched_nt = 0;
     if (m.cp->n_launch % 20000 == 2000) {   // a sign of life: once early, then every 20,000 layer calls with a pair
         m.cp_print();
     }

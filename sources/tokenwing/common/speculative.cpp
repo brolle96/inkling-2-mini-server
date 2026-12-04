@@ -1710,11 +1710,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     llama_set_nextn_layer_offset(ctx_dft, head);
                 }
 
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-                if (rc != 0) {
-                    SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
-                            head, (int) rc, (int) batch_in.tokens[0].pos[0]);
-                    ok = false;
+                const int32_t n_batch_dft = (int32_t) llama_n_batch(ctx_dft);
+                for (int32_t off = 0; off < batch.size(); off += n_batch_dft) {
+                    const int32_t n_cur = std::min(n_batch_dft, batch.size() - off);
+                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get_sub_batch(off, n_cur));
+                    if (rc != 0) {
+                        SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
+                                head, (int) rc, (int) batch_in.tokens[off].pos[0]);
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) {
                     break;
                 }
             }

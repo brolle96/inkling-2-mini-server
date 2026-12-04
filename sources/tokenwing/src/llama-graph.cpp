@@ -3138,7 +3138,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             mark_zero_tail(cur_gate_mm, gate_w);
         }
         cb(experts, "ffn_moe_down", il);
-        if (cp_launch != nullptr && wave == 0 && nt == 1 && x_c == nullptr) {   // MOE_COPROC: the second card's pairs into their (zero) columns
+        if (cp_launch != nullptr && wave == 0 && nt <= 4 && x_c == nullptr) {   // MOE_COPROC: the second card's pairs into their (zero) columns
             experts = ggml_map_custom2_inplace(ctx0, experts, cp_launch, llama_moe_stream::cp_join_op, 1, mstream->cp_ud(il));
             cb(experts, "ffn_moe_down_joined", il);
         }
@@ -3532,8 +3532,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 }
             };
 
-            // MOE_STREAM_GUESS_CHEAP=2: a one-token graph builds no guess (as the last streamed layer, which has none)
-            const bool guess_none = mstream->guess_cheap_mode() >= 2 && n_tokens == 1 && !rec && !mstream->rec_on();
+            // MOE_STREAM_GUESS_CHEAP=2: a small decode/verify graph builds no guess (as the last streamed layer, which has none)
+            const bool guess_none = mstream->guess_cheap_mode() >= 2 && n_tokens <= 4 && !rec && !mstream->rec_on();
             if (guess_none) {
                 static bool said_none = false;
                 if (!said_none) {
@@ -3953,6 +3953,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 cb(diag, "ffn_moe_topk_vram", il);
                 vram_out_early = build_vram_chain(diag, nullptr, nullptr, true);   // (absolute places)
                 ggml_build_forward_expand(gf, vram_out_early);
+                run_moe_window();   // the builder's window nodes, last (overlapped with CPU+CUDA0)
             }
             if (weights_deferred && !weights_expanded) {   // This layer got no mark - the chain after the guess blocks, still before the remap op and the other CPU nodes
                 ggml_build_forward_expand(gf, weights);
@@ -4094,7 +4095,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 cb(ids_gemm, "ffn_moe_topk_stream", il);
 
                 // MOE_COPROC: after the remap op, before the host's expert matmuls - the second card starts on its pairs
-                if (w == 0 && n_waves == 1 && n_tokens == 1 && lm_phase == 0 && mstream->cp_ud(il) != nullptr) {
+                if (w == 0 && n_waves == 1 && n_tokens <= 4 && lm_phase == 0 && mstream->cp_ud(il) != nullptr) {
                     cp_launch = ggml_map_custom3(ctx0, ids_cont, cur_in, ids_gemm, llama_moe_stream::cp_launch_op, 1, mstream->cp_ud(il));
                     cb(cp_launch, "ffn_moe_coproc_launch", il);
                     ggml_build_forward_expand(gf, cp_launch);
