@@ -1149,6 +1149,7 @@ void process_shaders() {
     string_to_spv("inkling2_l2_clip_f32",        "inkling2_l2_clip.comp",        {});
     string_to_spv("inkling2_short_conv_f32",     "inkling2_short_conv.comp",     {});
     string_to_spv("inkling2_depth_mix_f32",      "inkling2_depth_mix.comp",      {});
+    string_to_spv("inkling2_depth_mix4_f32",     "inkling2_depth_mix4.comp",     {});
     string_to_spv("inkling2_loop_ctrl_down_f32", "inkling2_loop_ctrl_down.comp", {});
     string_to_spv("inkling2_loop_ctrl_up_f32",   "inkling2_loop_ctrl_up.comp",   {});
 
