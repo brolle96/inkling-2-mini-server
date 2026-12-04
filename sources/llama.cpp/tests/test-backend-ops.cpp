@@ -4463,6 +4463,46 @@ struct test_add_rms_norm : public test_case {
     }
 };
 
+// GGML_OP_RMS_NORM + GGML_OP_MUL by a weight row (fused operation), optionally on a strided view
+struct test_rms_norm_mul : public test_case {
+    const int64_t n, rows;
+    const bool    view;
+
+    ggml_tensor * out = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_MUL";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { out }; }
+
+    std::string vars() override { return VARS_TO_STR3(n, rows, view); }
+
+    test_rms_norm_mul(int64_t n = 2304, int64_t rows = 1, bool view = false) : n(n), rows(rows), view(view) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // the view takes the first n elements of rows that are n + 6 long: a stride that is not a multiple of 4
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, view ? n + 6 : n, rows);
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+        ggml_set_name(a, "a");
+        ggml_set_name(w, "w");
+
+        ggml_tensor * x = view ? ggml_view_2d(ctx, a, n, rows, a->nb[1], 0) : a;
+        out = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -10.f, 10.f);
+        }
+    }
+};
+
 // GGML_OP_ADD + GGML_OP_RMS_NORM + GGML_OP_MUL (fused operation)
 struct test_add_rms_norm_mul : public test_case {
     const std::array<int64_t, 4> ne;
@@ -13543,6 +13583,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (uint32_t n : { 768, 1024, 1280 }) {
         for (bool bias : { false, true }) {
             test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, { n, 257, 1, 1 }, 1e-5f, false, true, bias));
+        }
+    }
+
+    // rms_norm times a weight row: at and around the row lengths of the vec4 path (more than 512, multiple of 4),
+    // more than one loop round (above 4096), several rows, and a strided view
+    for (int64_t n : { 512, 516, 2304, 2306, 4096, 4100, 9000 }) {
+        for (int64_t rows : { 1, 3 }) {
+            test_cases.emplace_back(new test_rms_norm_mul(n, rows, false));
+            test_cases.emplace_back(new test_rms_norm_mul(n, rows, true));
         }
     }
 

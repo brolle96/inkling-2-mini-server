@@ -3909,6 +3909,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_mul_add[1][1][pm][i], name + "_bf16_bf16" + suffix, RMS_SHADER(rms_norm_mul_add_bf16_bf16), "main", 5, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, pm, block_size, rms_unroll}, 1, true, rms_subgroups);
         }
     }
+    if (rms_subgroups) {
+        // F32 rows of more than 512 elements in whole vec4 units: 4 elements per load (see rms_norm4.comp)
+        ggml_vk_create_pipeline2(device, device->pipeline_rms_norm4_f32[0], "rms_norm4_f32",     rms_norm4_f32_len, rms_norm4_f32_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0}, 1, true, true);
+        ggml_vk_create_pipeline2(device, device->pipeline_rms_norm4_f32[1], "rms_norm4_mul_f32", rms_norm4_f32_len, rms_norm4_f32_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1}, 1, true, true);
+    }
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_add_partials_f32, "rms_norm_mul_add_partials_f32", rms_norm_mul_add_partials_f32_len, rms_norm_mul_add_partials_f32_data, "main", 6, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 0}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_add_mul_partials_f32, "rms_norm_mul_add_mul_partials_f32", rms_norm_mul_add_partials_f32_len, rms_norm_mul_add_partials_f32_data, "main", 6, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 1}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_set_rows_f32_f32, "rms_norm_set_rows_f32_f32", RMS_SHADER(rms_norm_set_rows_f32_f32), "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0, 0, rms_set_rows_block_size, rms_unroll}, 1, true, rms_subgroups);
@@ -10300,6 +10305,24 @@ static vk_pipeline ggml_vk_rms_norm_pipeline(const std::array<vk_pipeline, 3> & 
     return pipelines[2];
 }
 
+// rms_norm4.comp binds its buffers as vec4 arrays: an F32 row of more than 512 elements (shorter rows already take
+// one loop round in rms_norm.comp) whose length, offsets and strides are whole vec4 units. weight is the row of
+// the fused multiply, or nullptr.
+static bool ggml_vk_rms_norm4_ok(const ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * weight, const ggml_tensor * dst) {
+    static const bool on = getenv("GGML_VK_NO_RMS_NORM4") == nullptr; // switch for comparisons
+    const int64_t n = src0->ne[0];
+    if (!on || n <= 512 || n % 4 != 0) {
+        return false;
+    }
+    auto vec4_units = [&](const ggml_tensor * t) {
+        return get_misalign_bytes(ctx, t) % 16 == 0 && t->nb[1] % 16 == 0 && t->nb[2] % 16 == 0 && t->nb[3] % 16 == 0;
+    };
+    if (!vec4_units(src0) || !vec4_units(dst)) {
+        return false;
+    }
+    return !weight || (weight->type == GGML_TYPE_F32 && weight->ne[0] == n && vec4_units(weight));
+}
+
 static bool ggml_vk_concat_is_transposed(const vk_device & device, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     if (ggml_get_op_params_i32(dst, 0) != 0) {           // dim 0 only
         return false;
@@ -10764,6 +10787,13 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
             if (ctx->do_add_rms_partials) {
                 return ctx->fused_rms_norm_mode == RMS_NORM_MUL ? ctx->device->pipeline_rms_norm_mul_partials_f32 : ctx->device->pipeline_rms_norm_partials_f32;
+            }
+            {
+                const bool mul = ctx->fused_rms_norm_mode == RMS_NORM_MUL;
+                if ((mul || ctx->fused_rms_norm_mode == RMS_NORM_COUNT) && ctx->device->pipeline_rms_norm4_f32[mul] &&
+                    ggml_vk_rms_norm4_ok(ctx, src0, mul ? src1 : nullptr, dst)) {
+                    return ctx->device->pipeline_rms_norm4_f32[mul];
+                }
             }
             return ggml_vk_rms_norm_pipeline(ctx->device->pipeline_rms_norm[0][ctx->fused_rms_norm_mode == RMS_NORM_MUL], src0->ne[0]);
         }
